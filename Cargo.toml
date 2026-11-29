@@ -7,6 +7,7 @@ members = [
     "crates/fireweb-mmap",
     "crates/fireweb-simd",
     "crates/fireweb-cuda",
+    "crates/fireweb-app",
 ]
 
 [profile.release]

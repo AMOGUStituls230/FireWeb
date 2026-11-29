@@ -1099,11 +1099,9 @@ pub fn load_model<'a>(
     let layer_specs = loaded.header.layer_specs.clone();
     let embd_raw = std::mem::take(&mut loaded.embd_raw);
 
-    // Q8_0 KV cache: the fused qk_rope_kv_q8 + gqa_attn_gqa_q8 path requires
-    // grouped-attention eligibility and per-head q/k norms on every standard
-    // layer. ~34B per 32 elems vs 64B f16 (~47% smaller KV footprint).
-    // FIREWEB_KV_F16=1 forces the f16 path.
-    let kv_is_q8 = std::env::var_os("FIREWEB_KV_F16").is_none()
+    // Q8_0 KV cache: opt-in only (FIREWEB_KV_Q8=1) so default runs match
+    // what a stock user gets elsewhere (f16 KV). ~34B per 32 elems vs 64B.
+    let kv_is_q8 = std::env::var_os("FIREWEB_KV_Q8").is_some()
         && attn_group_eligible(&cfg)
         && layer_specs
             .iter()
