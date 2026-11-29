@@ -790,8 +790,10 @@ impl<'a> CudaStream<'a> {
         unsafe { (self.api.cuGraphDestroy)(graph) };
         check(res, "cuGraphInstantiateWithFlags")?;
         Ok(CudaGraphExec {
-            api: self.api,
+            cu_graph_launch: self.api.cuGraphLaunch,
+            cu_graph_exec_destroy: self.api.cuGraphExecDestroy,
             exec,
+            _marker: std::marker::PhantomData,
         })
     }
 }
@@ -804,15 +806,23 @@ impl Drop for CudaStream<'_> {
     }
 }
 
+/// Instantiated CUDA graph. The `'a` parameter is phantom — the two driver
+/// entry points the exec needs are copied out of `CudaApi` at instantiation,
+/// so an exec is NOT tied to a `CudaApi` borrow and can be stored in
+/// long-lived caches (e.g. `Runner`). It keeps the stream's api lifetime for
+/// covariance/source compatibility. CUDA graphs are stream-agnostic after
+/// instantiation — `cuGraphLaunch` accepts whichever stream the caller uses.
 pub struct CudaGraphExec<'a> {
-    api: &'a CudaApi,
+    cu_graph_launch: unsafe extern "system" fn(CUgraphExec, CUstream) -> CUresult,
+    cu_graph_exec_destroy: unsafe extern "system" fn(CUgraphExec) -> CUresult,
     exec: CUgraphExec,
+    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl CudaGraphExec<'_> {
     pub fn launch(&self, stream: &CudaStream<'_>) -> Result<(), String> {
         check(
-            unsafe { (self.api.cuGraphLaunch)(self.exec, stream.stream) },
+            unsafe { (self.cu_graph_launch)(self.exec, stream.stream) },
             "cuGraphLaunch",
         )
     }
@@ -821,7 +831,7 @@ impl CudaGraphExec<'_> {
 impl Drop for CudaGraphExec<'_> {
     fn drop(&mut self) {
         unsafe {
-            (self.api.cuGraphExecDestroy)(self.exec);
+            (self.cu_graph_exec_destroy)(self.exec);
         }
     }
 }

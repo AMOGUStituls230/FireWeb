@@ -175,10 +175,14 @@ kern-rust-cuda.exe run model.fwb --ids ... --rep-penalty 1.1 --no-repeat-ngram 4
 
 | Engine | Qwen3-4B tok/s | Ling-3.0-tiny tok/s |
 |---|---|---|
-| FireWeb | 49.28 | **214.07** |
+| FireWeb (wave-5, f16 KV default) | **64.59** | ~191 |
 | Ollama | 49.08 | 115.25 |
 | llama.cpp | 59.5 | 118.4 |
 
-At a full 4k KV window dense Qwen is attention-bound: FireWeb ≈ Ollama,
-llama.cpp ahead. MoE Ling stays ~+80-86% ahead of both. Short-ctx chat
-numbers above remain the typical-case comparison.
+Wave-5 (raw kernel opts, no KV tricks): f16 GQA attention rewrite
+(vectorized v4 staging, unrolled score/V loops, splits 8→16 @ctx>2048),
+batched chunked prefill (~2.5× TTFT), fused `tok_step_epilogue`,
+Q8-attn running-pointer/unroll path. ids bit-identical; verify_kernels
+all PASS. **Dense Qwen now beats llama.cpp by +8.5% and Ollama by +31%
+at a full 4k KV window** (was parity/loss before). Short-ctx chat:
+~74–76 tok/s vs llama.cpp ~65.5 (+13%), Ollama ~63–66.

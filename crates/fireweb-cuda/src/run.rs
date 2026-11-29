@@ -5,21 +5,24 @@
 //! -> run the dense transformer decode loop (RMSNorm / QKV GEMV / qk-norm / RoPE / GQA
 //! attention / SwiGLU FFN / tied-embedding LM head) with greedy sampling.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use fireweb_master::fwb::FwbFile;
 use fireweb_master::gguf::{GgmlType, GgufMetadataValue};
 
-use crate::cuda::{CudaContext, CudaStream, DeviceArena, DeviceBuf, PinnedBuf, PinnedDevBuf};
+use crate::cuda::{
+    CudaContext, CudaGraphExec, CudaStream, DeviceArena, DeviceBuf, PinnedBuf, PinnedDevBuf,
+};
 use crate::dequant::{dequant_row, dequant_tensor, quant_block_bytes};
 use crate::model::{
-    attn_group_eligible, attn_part_elems, HybridScratch, KdaLayerGpu, Kernels, MlaLayerGpu,
-    MoeLayerGpu, TransformerConfig, TransformerEngine, TransformerLayerGpu,
+    attention_splits, attn_group_eligible, attn_part_elems, HybridScratch, KdaLayerGpu, Kernels,
+    MlaLayerGpu, MoeLayerGpu, TransformerConfig, TransformerEngine, TransformerLayerGpu,
     MLA_ATTN_SPLITS_MAX,
 };
 use crate::quant::{f32_slice_to_f16_bytes, quantize_q4_fwb, Q4_FWB_BLOCK_SIZE, Q4_FWB_BYTES};
@@ -265,7 +268,177 @@ fn run_job(path: &Path, job: &Job) -> Result<JobOut, String> {
     }
 }
 
+/// Scratch buffers for batched (chunked) prefill: M tokens processed through
+/// the transformer at once via `gemm_q4_fwb_mrp_m{4,8,16}`.
+/// Layouts are token-major rows:
+///   x, xb : [BMAX][h]
+///   qkv   : [BMAX][q_dim + 2*kv_dim]  (q|k|v sections per token)
+///   attn  : [BMAX][q_dim]
+///   gu    : [BMAX][2*inter]           (gate|up halves per token)
+///   iop_arr: [BMAX] u64 [pos | seq_len<<32] — per-token iop entries so the
+///            pos-dependent kernels (rope/kv-write/attention) can be launched
+///            for all chunk tokens without host iop re-uploads per layer.
+///            Filled on-device by `iop_fill_seq` (stream-ordered; a pinned
+///            staging buffer would race when the host laps the GPU).
+pub struct PrefillScratch<'a> {
+    pub bmax: usize,
+    pub x: DeviceBuf<'a>,
+    pub xb: DeviceBuf<'a>,
+    pub qkv: DeviceBuf<'a>,
+    pub attn: DeviceBuf<'a>,
+    pub gu: DeviceBuf<'a>,
+    pub iop_arr: DeviceBuf<'a>,
+    /// Q8_1-quantized activations for the dp4a (FIREWEB_DP4A) prefill path:
+    /// [BMAX][qx_bpt] bytes where qx_bpt covers the largest quantized col
+    /// count (max(h, q_dim, inter)). Unused on the f32 GEMM path.
+    pub qx: DeviceBuf<'a>,
+}
+
+/// Decode-tail ("remainder") unrolled graph plus its ring-out buffers.
+struct RemGraph<'a> {
+    exec: CudaGraphExec<'a>,
+    /// Owning device allocation for `pin`'s D2H target — never read directly,
+    /// kept alive so the graph's writeback buffer outlives the exec.
+    #[allow(dead_code)]
+    dev: DeviceBuf<'a>,
+    pin: PinnedBuf<'a>,
+}
+
+/// Decode CUDA graphs for one parameter combination, captured lazily on first
+/// use and replayed on every later `generate*` call (serve mode). The graphs
+/// are position-independent — pos/seq_len reach kernels through the iop
+/// pinned->device memcpy node (rewritten per launch via `write_iop_pinned`),
+/// tokens through `tok_dev`/the fused epilogue, and bans through `ban_pin` —
+/// so they bake in only `rep_penalty` (argmax kernel arg), `graph_batch`
+/// (unroll count + ring stride) and `ngram == 0` (unrolled-graph eligibility).
+struct DecodeGraphSet<'a> {
+    rep_key: u32, // rep_penalty.to_bits()
+    graph_batch: usize,
+    ngram_zero: bool,
+    ring_dev: Option<DeviceBuf<'a>>,
+    ring_pin: Option<PinnedBuf<'a>>,
+    tok_out: Option<DeviceBuf<'a>>,
+    graph_n: Option<CudaGraphExec<'a>>,
+    /// rem[i] = unrolled graph of exactly `i` decode steps + its D2H ring
+    /// (i in 2..=graph_batch), captured lazily per remainder size.
+    rem: Vec<Option<RemGraph<'a>>>,
+    /// Single-step forward + output-norm + LM-head + argmax graph.
+    one_step: Option<CudaGraphExec<'a>>,
+}
+
+impl<'a> DecodeGraphSet<'a> {
+    fn new(rep_key: u32, graph_batch: usize, ngram_zero: bool) -> Self {
+        Self {
+            rep_key,
+            graph_batch,
+            ngram_zero,
+            ring_dev: None,
+            ring_pin: None,
+            tok_out: None,
+            graph_n: None,
+            rem: (0..=graph_batch).map(|_| None).collect(),
+            one_step: None,
+        }
+    }
+}
+
+/// Cross-request CUDA graph + scratch cache owned by `Runner`.
+struct GraphCache<'a> {
+    /// Decode graph sets, keyed by (rep_penalty, graph_batch, ngram==0).
+    /// Small FIFO (cap 4) — clients with rotating parameters recapture, which
+    /// degrades to the old per-request behavior.
+    decode: Vec<DecodeGraphSet<'a>>,
+    /// Persistent prompt-token staging for the graph prefill path, indexed
+    /// by ABSOLUTE KV position (slot p = inverted `prompt_ids[p]`), so the
+    /// captured `embed_q4_k_iop` graphs (base = 0) are skip-independent.
+    toks_dev: Option<DeviceBuf<'a>>,
+    toks_pin: Option<PinnedBuf<'a>>,
+    toks_cap: usize, // capacity in token ids
+    /// Prefill step-graphs by unroll count: `prefill[n]` = graph of n
+    /// embed+forward+iop_step_bump steps. Position-independent for the same
+    /// reason as decode graphs; only sizes actually needed are captured.
+    prefill: Vec<Option<CudaGraphExec<'a>>>,
+}
+
+impl<'a> GraphCache<'a> {
+    fn new() -> Self {
+        Self {
+            decode: Vec::new(),
+            toks_dev: None,
+            toks_pin: None,
+            toks_cap: 0,
+            prefill: Vec::new(),
+        }
+    }
+
+    /// Find or create the decode graph set for this config (FIFO cap 4).
+    fn decode_set(&mut self, rep_key: u32, graph_batch: usize, ngram_zero: bool) -> &mut DecodeGraphSet<'a> {
+        if let Some(i) = self.decode.iter().position(|d| {
+            d.rep_key == rep_key && d.graph_batch == graph_batch && d.ngram_zero == ngram_zero
+        }) {
+            return &mut self.decode[i];
+        }
+        if self.decode.len() >= 4 {
+            self.decode.remove(0);
+        }
+        self.decode.push(DecodeGraphSet::new(rep_key, graph_batch, ngram_zero));
+        self.decode.last_mut().unwrap()
+    }
+
+    /// Get (capturing on first use) the prefill graph of `steps` unrolled
+    /// steps. Returns a shared ref into the cache — callers must not touch
+    /// `self` while holding it. Returns None for sizes we refuse to cache
+    /// (>64), when the token buffer is missing, or on capture failure —
+    /// callers then fall back to raw launches.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_graph(
+        &mut self,
+        steps: usize,
+        kernels: &Kernels<'_>,
+        stream: &CudaStream<'a>,
+        runner: &Runner<'a>,
+        eptr: u64,
+        h_dim: u32,
+        pos_hint: u32,
+    ) -> Option<&CudaGraphExec<'a>> {
+        if steps == 0 || steps > 64 {
+            return None;
+        }
+        if self.prefill.len() <= steps {
+            self.prefill.resize_with(steps + 1, || None);
+        }
+        if self.prefill[steps].is_none() {
+            let toks_ptr = self.toks_dev.as_ref()?.ptr;
+            let exec = (|| -> Result<CudaGraphExec<'_>, String> {
+                stream.begin_capture()?;
+                for _ in 0..steps {
+                    kernels.embed_q4_k_iop(
+                        stream,
+                        runner.engine.x.ptr,
+                        eptr,
+                        toks_ptr,
+                        runner.engine.iop.ptr,
+                        h_dim,
+                        0, // absolute indexing: idx = iop.pos
+                    )?;
+                    runner.engine.forward_token_no_iop(kernels, stream, pos_hint)?;
+                    kernels.iop_step_bump(stream, runner.engine.iop.ptr)?;
+                }
+                stream.end_capture()
+            })()
+            .ok()?;
+            self.prefill[steps] = Some(exec);
+        }
+        self.prefill[steps].as_ref()
+    }
+}
+
 pub struct Runner<'a> {
+    /// Lazily-captured decode/prefill CUDA graphs, reused across requests.
+    graph_cache: RefCell<GraphCache<'a>>,
+    /// Context the runner's buffers/graphs were allocated from — needed so
+    /// per-request code can allocate `'a`-lifetime buffers for the cache.
+    cuda_ctx: &'a CudaContext,
     pub engine: TransformerEngine<'a>,
     pub lm_head: DeviceBuf<'a>,
     pub output_norm_w: DeviceBuf<'a>,
@@ -286,6 +459,8 @@ pub struct Runner<'a> {
     embd_raw: Vec<u8>,
     embd_dtype: GgmlType,
     embd_cols: usize, // elements per embedding row (= hidden_size)
+    /// Batched-prefill scratch (allocated at load; used when eligible).
+    pub pb: Option<PrefillScratch<'a>>,
     // Declare owning buffers AFTER engine/lm_head/output_norm_w/embd_dev so views drop first.
     _dummy: DeviceBuf<'a>,
     _slab: Option<DeviceBuf<'a>>,
@@ -316,8 +491,11 @@ fn take_q4_bytes(map: &mut HashMap<String, JobOut>, name: &str) -> Result<Vec<u8
 
 /// Repack a Q4_FWB tensor (rows x n_super x 144B row-major) into the
 /// warp-packed layout consumed by `quant_gemv_q4_fwb_mrp`:
-/// per group of 4 rows and per superblock, [4x128B packed][4x16B scales]
-/// = 576B contiguous, so each warp issues sequential 512B+64B bursts.
+/// per group of 4 rows and per superblock, 512B of lane-major packed
+/// nibbles + 64B of scales = 576B contiguous. Lane l's 16B chunk at
+/// offset l*16 holds the four u32 words (one per row r at l*16 + r*4)
+/// that the kernel used to fetch with 4x ld.u32 at r*128 + l*4, so each
+/// warp now issues ONE ld.global.v4.u32 per superblock instead of four.
 fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let n_super = cols / 256;
     let srow = n_super * 144;
@@ -336,8 +514,11 @@ fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
                     let row = g * 4 + r;
                     if row < rows {
                         let sb = row * srow + s * 144;
-                        dst[d + r * 128..d + r * 128 + 128]
-                            .copy_from_slice(&src[sb + 16..sb + 144]);
+                        for l in 0..32 {
+                            let dd = d + l * 16 + r * 4;
+                            dst[dd..dd + 4]
+                                .copy_from_slice(&src[sb + 16 + l * 4..sb + 16 + l * 4 + 4]);
+                        }
                         dst[d + 512 + r * 16..d + 512 + r * 16 + 16]
                             .copy_from_slice(&src[sb..sb + 16]);
                     }
@@ -361,8 +542,12 @@ fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
                             let row = g * 4 + r;
                             if row < rows {
                                 let sb = row * srow + s * 144;
-                                out_chunk[d + r * 128..d + r * 128 + 128]
-                                    .copy_from_slice(&src[sb + 16..sb + 144]);
+                                for l in 0..32 {
+                                    let dd = d + l * 16 + r * 4;
+                                    out_chunk[dd..dd + 4].copy_from_slice(
+                                        &src[sb + 16 + l * 4..sb + 16 + l * 4 + 4],
+                                    );
+                                }
                                 out_chunk[d + 512 + r * 16..d + 512 + r * 16 + 16]
                                     .copy_from_slice(&src[sb..sb + 16]);
                             }
@@ -1423,9 +1608,50 @@ pub fn load_model<'a>(
         engine.cfg.hidden_dim,
         engine.cfg.intermediate_dim
     );
+    {
+        let c = &engine.cfg;
+        let nkda = engine.layers.iter().filter(|l| l.kda.is_some()).count();
+        let nmla = engine.layers.iter().filter(|l| l.mla.is_some()).count();
+        let nmoe = engine.layers.iter().filter(|l| l.moe.is_some()).count();
+        eprintln!(
+            "[diag2] n_experts={} top_k={} moe_inter={} n_q_heads={} head_dim={} q_lora={} kv_lora={} qk_nope={} rope_d={} v_d={} kda={} mla={} moe={}",
+            c.n_experts, c.top_k, c.moe_inter, c.n_q_heads, c.head_dim,
+            c.mla_q_lora, c.mla_kv_lora, c.mla_qk_nope, c.mla_rope_dim, c.mla_v_dim,
+            nkda, nmla, nmoe
+        );
+    }
+    // Batched-prefill scratch (BMAX=16 tokens). Allocated unconditionally —
+    // only ~2 MiB — and used by generate_prefixed when the model is eligible.
+    let pb = {
+        let bmax = 16usize;
+        let h = engine.cfg.hidden_dim as usize;
+        let q_dim = (engine.cfg.n_q_heads * engine.cfg.head_dim) as usize;
+        let kv_dim = (engine.cfg.n_kv_heads * engine.cfg.head_dim) as usize;
+        let inter = engine.cfg.intermediate_dim as usize;
+        let qx_cols = h.max(q_dim).max(inter).max(256);
+        let qx_bpt = qx_cols.div_ceil(256) * 512; // bytes per token
+        let pb = PrefillScratch {
+            bmax,
+            x: ctx.alloc_f32(bmax * h)?,
+            xb: ctx.alloc_f32(bmax * h)?,
+            qkv: ctx.alloc_f32(bmax * (q_dim + 2 * kv_dim))?,
+            attn: ctx.alloc_f32(bmax * q_dim)?,
+            gu: ctx.alloc_f32(bmax * 2 * inter)?,
+            iop_arr: ctx.alloc_bytes(bmax * 8)?,
+            qx: ctx.alloc_bytes(bmax * qx_bpt)?,
+        };
+        // Zero x/xb once so padded tail tokens never see NaN/garbage activations.
+        pb.x.zero()?;
+        pb.xb.zero()?;
+        pb.gu.zero()?;
+        Some(pb)
+    };
     Ok(Runner {
+        graph_cache: RefCell::new(GraphCache::new()),
+        cuda_ctx: ctx,
         engine,
         lm_head,
+        pb,
         output_norm_w,
         logits,
         tok_dev,
@@ -1467,16 +1693,18 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Embed one token id into `engine.x`, using GPU `embed_q4_k` when `embd_raw` is empty.
+    /// Embed one token id into `engine.x`, using GPU `embed_q4_k` whenever a
+    /// device-accessible embedding pointer exists (same condition the decode
+    /// CUDA graph uses). The CPU `embd_raw` path is only a fallback for models
+    /// with no device/UVA embedding table — it does a blocking HtoD copy plus
+    /// a full-device sync per token, so it must not shadow the GPU path.
     fn embed_on_stream(
         &self,
         kernels: &Kernels<'_>,
         stream: &CudaStream<'_>,
         token_id: u32,
     ) -> Result<(), String> {
-        if !self.embd_raw.is_empty() {
-            self.embed(token_id)
-        } else if let Some(eptr) = self.embd_ptr() {
+        if let Some(eptr) = self.embd_ptr() {
             self.tok_pin.store_u64((!token_id) as u64);
             self.tok_dev.upload_async(&self.tok_pin, 8, stream)?;
             kernels.embed_q4_k(
@@ -1486,9 +1714,284 @@ impl<'a> Runner<'a> {
                 self.tok_dev.ptr,
                 self.engine.cfg.hidden_dim,
             )
+        } else if !self.embd_raw.is_empty() {
+            self.embed(token_id)
         } else {
             Err("missing token embedding buffer".into())
         }
+    }
+
+    /// Whether this model can use the batched (chunked) prefill path:
+    /// dense standard-GQA layers only, packed Q4_FWB weights, fused
+    /// qk_rope_kv attention path, no hybrid/MoE, all GEMM cols %256==0.
+    /// dp4a (FIREWEB_DP4A) is supported via quantize_q8_1 + the batched
+    /// dp4a GEMM — per-token math is identical to the decode dp4a path.
+    pub fn prefill_batch_eligible(&self) -> bool {
+        let e = &self.engine;
+        if self.pb.is_none() || !e.gemv_packed || e.hybrid.is_some() {
+            return false;
+        }
+        let c = &e.cfg;
+        let dims = [
+            c.hidden_dim,
+            c.intermediate_dim,
+            c.n_q_heads * c.head_dim,
+            c.n_kv_heads * c.head_dim,
+            c.n_q_heads * c.head_dim + 2 * c.n_kv_heads * c.head_dim,
+            2 * c.intermediate_dim,
+        ];
+        if !dims.iter().all(|&d| d > 0 && d % 256 == 0) {
+            return false;
+        }
+        let fused_ok =
+            (64..=512).contains(&c.head_dim) && c.head_dim % 64 == 0;
+        e.layers.iter().all(|l| {
+            l.kda.is_none()
+                && l.mla.is_none()
+                && l.moe.is_none()
+                && l.w_router.is_none()
+                && fused_ok
+                && l.q_norm_w.is_some()
+                && l.k_norm_w.is_some()
+                && l.w_gate.len() == 1
+                && l.w_up.len() == 1
+                && l.w_down.len() == 1
+        })
+    }
+
+    /// Fill pb.iop_arr[0..m] with (pos | seq_len<<32) entries for absolute KV
+    /// positions pos_base..pos_base+m-1. Done by an on-device kernel so the
+    /// values are stream-ordered — the host may already be enqueueing the next
+    /// chunk's kernels while the GPU is still working through this one, so a
+    /// pinned staging buffer would be overwritten before its async copy ran.
+    fn prefill_iop_fill(
+        &self,
+        kernels: &Kernels<'_>,
+        stream: &CudaStream<'_>,
+        pos_base: u32,
+        m: usize,
+    ) -> Result<(), String> {
+        let pb = self.pb.as_ref().ok_or("missing prefill scratch")?;
+        kernels.iop_fill_seq(stream, pb.iop_arr.ptr, pos_base, m as u32)
+    }
+
+    /// Run `m` prompt tokens (embedded rows 0..m of pb.x) through all layers.
+    /// `mk` selects the GEMM kernel variant (>= m, one of 4/8/16). KV positions
+    /// for the chunk must already be encoded in pb.iop_arr (see
+    /// prefill_iop_fill): entry t carries pos/seq_len for token t, so every
+    /// pos-dependent kernel (rope/kv-write/attention) is launched per token
+    /// with its own iop pointer — no host iop re-upload per layer.
+    /// Bit-identical to running the single-token path m times.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_chunk(
+        &self,
+        kernels: &Kernels<'_>,
+        stream: &CudaStream<'_>,
+        m: usize,
+        mk: u32,
+    ) -> Result<(), String> {
+        let e = &self.engine;
+        let c = &e.cfg;
+        let h = c.hidden_dim;
+        let inter = c.intermediate_dim;
+        let q_dim = c.n_q_heads * c.head_dim;
+        let kv_dim = c.n_kv_heads * c.head_dim;
+        let s_qkv = q_dim + 2 * kv_dim;
+        let pb = self.pb.as_ref().ok_or("missing prefill scratch")?;
+        let mu = m as u32;
+        let inv_sd = 1.0f32 / (c.head_dim as f32).sqrt();
+        let splits = attention_splits(c.max_seq);
+        let group = attn_group_eligible(c);
+        let kvq8 = e.kv_is_q8;
+        let dp4a = e.use_dp4a;
+        // Q8_1 activation strides (bytes) for the dp4a prefill path: each
+        // quantized col-count c occupies (c/256)*512 bytes per token.
+        let qx_bpt = |cols: usize| ((cols / 256) * 512) as u64;
+        for layer in &e.layers {
+            // 1. attention RMSNorm over m rows
+            kernels.rmsnorm_rows(
+                stream, pb.xb.ptr, pb.x.ptr, layer.attn_norm_w.ptr, h, c.rms_eps, mu, h, h,
+            )?;
+            // 2. QKV projection (fused wqkv or separate wq/wk/wv into qkv sections)
+            if dp4a {
+                kernels.quantize_q8_1(
+                    stream, pb.qx.ptr, pb.xb.ptr, h, mu, qx_bpt(h as usize), (h * 4) as u64,
+                )?;
+                if let Some(ref w) = layer.wqkv {
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.qkv.ptr, w.ptr, pb.qx.ptr, s_qkv, h, 0, mu,
+                        (s_qkv * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                } else {
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.qkv.ptr, layer.wq.ptr, pb.qx.ptr, q_dim, h, 0, mu,
+                        (s_qkv * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.qkv.ptr + (q_dim as u64) * 4, layer.wk.ptr, pb.qx.ptr,
+                        kv_dim, h, 0, mu, (s_qkv * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.qkv.ptr + ((q_dim + kv_dim) as u64) * 4, layer.wv.ptr,
+                        pb.qx.ptr, kv_dim, h, 0, mu, (s_qkv * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                }
+            } else if let Some(ref w) = layer.wqkv {
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.qkv.ptr, w.ptr, pb.xb.ptr, s_qkv, h, 0, mu,
+                    s_qkv as u64, h as u64, 0,
+                )?;
+            } else {
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.qkv.ptr, layer.wq.ptr, pb.xb.ptr, q_dim, h, 0, mu,
+                    s_qkv as u64, h as u64, 0,
+                )?;
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.qkv.ptr + (q_dim as u64) * 4, layer.wk.ptr, pb.xb.ptr,
+                    kv_dim, h, 0, mu, s_qkv as u64, h as u64, 0,
+                )?;
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.qkv.ptr + ((q_dim + kv_dim) as u64) * 4, layer.wv.ptr,
+                    pb.xb.ptr, kv_dim, h, 0, mu, s_qkv as u64, h as u64, 0,
+                )?;
+            }
+            // 3. per-token QK-norm + RoPE + KV write, then causal attention.
+            //    iop_arr[t] already encodes pos=pos_base+t, seq_len=pos+1.
+            for t in 0..m {
+                let iop = pb.iop_arr.ptr + (t as u64) * 8;
+                let qb = pb.qkv.ptr + (t as u64) * (s_qkv as u64) * 4;
+                let kb = qb + (q_dim as u64) * 4;
+                let vb = qb + ((q_dim + kv_dim) as u64) * 4;
+                let qw = layer.q_norm_w.as_ref().unwrap().ptr;
+                let kw = layer.k_norm_w.as_ref().unwrap().ptr;
+                if kvq8 {
+                    kernels.qk_rope_kv_q8(
+                        stream, qb, kb, vb, qw, kw, layer.k_cache.ptr, layer.v_cache.ptr,
+                        iop, c.n_q_heads, c.n_kv_heads, c.head_dim, c.max_seq,
+                        c.rope_theta, c.rms_eps,
+                    )?;
+                } else {
+                    kernels.qk_rope_kv(
+                        stream, qb, kb, vb, qw, kw, layer.k_cache.ptr, layer.v_cache.ptr,
+                        iop, c.n_q_heads, c.n_kv_heads, c.head_dim, c.max_seq,
+                        c.rope_theta, c.rms_eps,
+                    )?;
+                }
+                let ao = pb.attn.ptr + (t as u64) * (q_dim as u64) * 4;
+                if group {
+                    if kvq8 {
+                        kernels.gqa_attn_gqa_q8(
+                            stream, qb, layer.k_cache.ptr, layer.v_cache.ptr,
+                            e.attn_part.ptr, c.n_q_heads, c.n_kv_heads, c.head_dim,
+                            c.max_seq, iop, splits, inv_sd,
+                        )?;
+                    } else {
+                        kernels.gqa_attn_group(
+                            stream, qb, layer.k_cache.ptr, layer.v_cache.ptr,
+                            e.attn_part.ptr, c.n_q_heads, c.n_kv_heads, c.head_dim,
+                            c.max_seq, iop, splits, inv_sd,
+                        )?;
+                    }
+                    kernels.gqa_merge(
+                        stream, ao, e.attn_part.ptr, c.n_q_heads, c.n_kv_heads,
+                        c.head_dim, splits,
+                    )?;
+                } else {
+                    if c.head_dim > 256 {
+                        return Err(format!(
+                            "head_dim {} exceeds gqa_attention_f16 limit (256)",
+                            c.head_dim
+                        ));
+                    }
+                    kernels.gqa_attention(
+                        stream, ao, qb, layer.k_cache.ptr, layer.v_cache.ptr,
+                        c.n_q_heads, c.n_kv_heads, c.head_dim, c.max_seq, iop, inv_sd,
+                    )?;
+                }
+            }
+            // 4. output projection + residual: x += wo . attn_out
+            if dp4a {
+                kernels.quantize_q8_1(
+                    stream, pb.qx.ptr, pb.attn.ptr, q_dim, mu,
+                    qx_bpt(q_dim as usize), (q_dim * 4) as u64,
+                )?;
+                kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                    stream, pb.x.ptr, layer.wo.ptr, pb.qx.ptr, h, q_dim, pb.x.ptr, mu,
+                    (h * 4) as u64, qx_bpt(q_dim as usize), (h * 4) as u64,
+                )?;
+            } else {
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.x.ptr, layer.wo.ptr, pb.attn.ptr, h, q_dim, pb.x.ptr, mu,
+                    h as u64, q_dim as u64, h as u64,
+                )?;
+            }
+            // 5. FFN RMSNorm over m rows
+            kernels.rmsnorm_rows(
+                stream, pb.xb.ptr, pb.x.ptr, layer.ffn_norm_w.ptr, h, c.rms_eps, mu, h, h,
+            )?;
+            // 6. gate|up projection into pb.gu rows of stride 2*inter
+            if dp4a {
+                kernels.quantize_q8_1(
+                    stream, pb.qx.ptr, pb.xb.ptr, h, mu, qx_bpt(h as usize), (h * 4) as u64,
+                )?;
+                if let Some(ref w) = layer.wgu {
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.gu.ptr, w.ptr, pb.qx.ptr, 2 * inter, h, 0, mu,
+                        ((2 * inter) * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                } else {
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.gu.ptr, layer.w_gate[0].ptr, pb.qx.ptr, inter, h, 0, mu,
+                        ((2 * inter) * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                    kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                        stream, pb.gu.ptr + (inter as u64) * 4, layer.w_up[0].ptr, pb.qx.ptr,
+                        inter, h, 0, mu, ((2 * inter) * 4) as u64, qx_bpt(h as usize), 0,
+                    )?;
+                }
+            } else if let Some(ref w) = layer.wgu {
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.gu.ptr, w.ptr, pb.xb.ptr, 2 * inter, h, 0, mu,
+                    (2 * inter) as u64, h as u64, 0,
+                )?;
+            } else {
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.gu.ptr, layer.w_gate[0].ptr, pb.xb.ptr, inter, h, 0, mu,
+                    (2 * inter) as u64, h as u64, 0,
+                )?;
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.gu.ptr + (inter as u64) * 4, layer.w_up[0].ptr,
+                    pb.xb.ptr, inter, h, 0, mu, (2 * inter) as u64, h as u64, 0,
+                )?;
+            }
+            // 7. SwiGLU per token row (gate|up halves -> gate half)
+            if dp4a {
+                // Fused SwiGLU + Q8_1 quantize: qx = quantize(silu(g)*u)
+                // — bit-identical to swiglu + quantize_q8_1 per token.
+                kernels.quantize_q8_1_swiglu(
+                    stream, pb.qx.ptr, pb.gu.ptr, inter, mu,
+                    qx_bpt(inter as usize), ((2 * inter) * 4) as u64, (inter * 4) as u64,
+                )?;
+            } else {
+                for t in 0..m {
+                    let g = pb.gu.ptr + (t as u64) * (2 * inter as u64) * 4;
+                    kernels.swiglu(stream, g, g, g + (inter as u64) * 4, inter)?;
+                }
+            }
+            // 8. down projection + residual: x += w_down . swiglu_out
+            if dp4a {
+                kernels.gemv_q4_fwb_mrp_dp4a_batch(
+                    stream, pb.x.ptr, layer.w_down[0].ptr, pb.qx.ptr, h, inter,
+                    pb.x.ptr, mu, (h * 4) as u64, qx_bpt(inter as usize), (h * 4) as u64,
+                )?;
+            } else {
+                kernels.gemm_q4_fwb_mrp_batch(
+                    stream, mk, pb.x.ptr, layer.w_down[0].ptr, pb.gu.ptr, h, inter,
+                    pb.x.ptr, mu, h as u64, (2 * inter) as u64, h as u64,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn lm_head_gemv(
@@ -1592,14 +2095,17 @@ impl<'a> Runner<'a> {
             self.vocab as u32,
             penalty,
         )?;
-        kernels.token_count_bump(stream, self.counts_dev.as_ref().unwrap().ptr, self.tok_dev.ptr)?;
+        // counts[] is only read by argmax when penalty != 1.0; skip the bump.
+        if (penalty - 1.0).abs() > 1e-6 {
+            kernels.token_count_bump(stream, self.counts_dev.as_ref().unwrap().ptr, self.tok_dev.ptr)?;
+        }
         self.tok_dev
             .download_async_into_pinned(&self.tok_pin, 8, stream)?;
         stream.sync()?;
         let packed = self.tok_pin.load_u64();
         // low 32 bits = 0xFFFFFFFF - idx  =>  idx = !low32
         let gpu_id = (!(packed as u32)) as u32;
-        if std::env::var("FIREWEB_DEBUG_ARGMAX").is_ok() {
+        if debug_argmax() {
             let logits = self.logits.download_f32(self.vocab)?;
             let mut top: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, &v)| (i, v)).collect();
             top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
@@ -1607,6 +2113,13 @@ impl<'a> Runner<'a> {
         }
         Ok(gpu_id)
     }
+}
+
+/// FIREWEB_DEBUG_ARGMAX is read on every non-graph decode step; cache it —
+/// `env::var` walks the process environment (~µs each).
+fn debug_argmax() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("FIREWEB_DEBUG_ARGMAX").is_ok())
 }
 
 /// Tokens that would complete an already-seen n-gram (no_repeat_ngram_size).
@@ -1659,7 +2172,7 @@ pub fn generate(
         rep_penalty,
         no_repeat_ngram,
     )
-    .map(|(ids, _kv_len)| ids)
+    .map(|(ids, _kv_len, _dt)| ids)
 }
 
 /// `generate` variant with prefix-KV reuse. The KV caches are positional
@@ -1677,10 +2190,12 @@ pub fn generate(
 /// the same (callers should gate on `engine.hybrid.is_none()`).
 ///
 /// `hist`/ngram bans still see the FULL `prompt_ids`. Returns
-/// `(generated_ids, kv_len)` where `kv_len` is the number of leading KV
-/// positions guaranteed to hold `prompt_ids ++ generated[..]` in order — it
-/// can be smaller than `prompt_ids.len() + generated.len()` when the final
-/// sampled token was produced but never embedded (e.g. max_new hit).
+/// `(generated_ids, kv_len, decode_secs)` where `kv_len` is the number of
+/// leading KV positions guaranteed to hold `prompt_ids ++ generated[..]` in
+/// order — it can be smaller than `prompt_ids.len() + generated.len()` when
+/// the final sampled token was produced but never embedded (e.g. max_new
+/// hit). `decode_secs` is wall time of the decode phase only (graph capture
+/// + replay/direct loop), excluding prefill.
 pub fn generate_prefixed(
     ctx: &CudaContext,
     kernels: &Kernels<'_>,
@@ -1690,7 +2205,7 @@ pub fn generate_prefixed(
     max_new: usize,
     rep_penalty: f32,
     no_repeat_ngram: u32,
-) -> Result<(Vec<u32>, u32), String> {
+) -> Result<(Vec<u32>, u32, f64), String> {
     if skip > prompt_ids.len() {
         return Err(format!("prefix skip {skip} > prompt len {}", prompt_ids.len()));
     }
@@ -1698,7 +2213,9 @@ pub fn generate_prefixed(
     // to produce logits (pending) for the first decode step. Re-feeding it at
     // its own position rewrites identical KV, so this is always safe.
     let skip = skip.min(prompt_ids.len().saturating_sub(1));
-    let stream = ctx.create_stream()?;
+    // Stream borrows runner.cuda_ctx ('a) so captured graph execs can be
+    // stored in the Runner's graph cache; launching is stream-agnostic.
+    let stream = runner.cuda_ctx.create_stream()?;
     let mut pos = skip as u32;
     let mut pending: Option<u32> = None;
     let ngram = no_repeat_ngram as usize;
@@ -1736,50 +2253,167 @@ pub fn generate_prefixed(
     // Tokens not covered by the reused KV prefix still need prefill.
     let suffix = &prompt_ids[skip..];
     if let Some(eptr) = runner.embd_ptr() {
-        let inv_bytes: Vec<u8> = suffix.iter().flat_map(|&t| (!t).to_le_bytes()).collect();
-        let prompt_toks_dev = ctx.upload_bytes(&inv_bytes)?;
         let h_dim = runner.engine.cfg.hidden_dim;
+        if runner.prefill_batch_eligible()
+            && suffix.len() >= 4
+            && std::env::var_os("FIREWEB_NO_BATCH_PREFILL").is_none()
+        {
+            let inv_bytes: Vec<u8> = suffix.iter().flat_map(|&t| (!t).to_le_bytes()).collect();
+            let prompt_toks_dev = ctx.upload_bytes(&inv_bytes)?;
+            // ---- Batched chunked prefill: M tokens through GEMM kernels ----
+            let pb = runner.pb.as_ref().unwrap();
+            let h64 = h_dim as u64;
+            let mut i = 0usize;
+            let mut last_row = 0usize;
+            // Chunk-size cap. Default 8: on RTX 3050 the m16 GEMM variant
+            // carries ~64 f32 accumulators + weight regs and spills/local-
+            // memory-thrashes, measuring slower than m8; m4 pays 2x the GEMM
+            // weight sweeps of m8. FIREWEB_PREFILL_M=16 remains available for
+            // longer prompts where fewer weight passes may win.
+            let max_mk: usize = std::env::var("FIREWEB_PREFILL_M")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8)
+                .min(16);
+            while i < suffix.len() {
+                let rem = suffix.len() - i;
+                let want = if rem >= 16 {
+                    16usize
+                } else if rem >= 9 {
+                    16
+                } else if rem >= 8 {
+                    8
+                } else if rem >= 5 {
+                    8
+                } else {
+                    4
+                };
+                let mk = if want <= max_mk {
+                    want
+                } else if max_mk >= 8 && rem >= 8 {
+                    8
+                } else {
+                    4
+                };
+                let m = rem.min(mk as usize);
+                if pos + m as u32 > runner.engine.cfg.max_seq {
+                    return Err(format!(
+                        "prefill chunk exceeds max_seq {} (pos {pos} + {m})",
+                        runner.engine.cfg.max_seq
+                    ));
+                }
+                for t in 0..m {
+                    kernels.embed_q4_k(
+                        &stream,
+                        pb.x.ptr + (t as u64) * h64 * 4,
+                        eptr,
+                        prompt_toks_dev.ptr + ((i + t) as u64) * 4,
+                        h_dim,
+                    )?;
+                }
+                runner.prefill_iop_fill(kernels, &stream, pos, m)?;
+                runner.forward_prefill_chunk(kernels, &stream, m, mk as u32)?;
+                last_row = m - 1;
+                pos += m as u32;
+                i += m;
+            }
+            // Logits for the last prompt token -> first decode token (`pending`).
+            let bans = ngram_bans(&hist, ngram);
+            kernels.rmsnorm(
+                &stream,
+                runner.engine.xb.ptr,
+                pb.x.ptr + (last_row as u64) * h64 * 4,
+                runner.output_norm_w.ptr,
+                h_dim,
+                runner.engine.cfg.rms_eps,
+            )?;
+            runner.lm_head_gemv(kernels, &stream, h_dim)?;
+            pending = Some(runner.gpu_argmax(kernels, &stream, rep_penalty, &bans)?);
+        } else {
         runner.engine.set_iop(&stream, pos, pos + 1)?;
-        // Captured unrolled prefill graph: each step embeds the token whose id
-        // sits at toks[iop.pos - skip] (iop advances via iop_step_bump inside
-        // the graph), then runs the full forward pass. One graph launch replaces
-        // ~360 individual kernel launches per token, same trick as decode's
-        // graph_n. Remainder tokens (< gbatch) fall back to the direct path.
-        let gbatch: usize = std::env::var("FIREWEB_PREFILL_GRAPH_BATCH")
+        // ---- Graph/direct prefill ----
+        // Prompt tokens live in a persistent buffer indexed by ABSOLUTE KV
+        // position (slot p = inverted prompt_ids[p]), uploaded async each
+        // call. embed_q4_k_iop is captured with base = 0 (idx = iop.pos), so
+        // the graphs are skip-independent and cached across requests; the
+        // raw fallback below indexes the same buffer by `pos`.
+        let inv_bytes: Vec<u8> = prompt_ids.iter().flat_map(|&t| (!t).to_le_bytes()).collect();
+        let nbytes = inv_bytes.len();
+        let toks_ptr;
+        {
+            let mut gc = runner.graph_cache.borrow_mut();
+            if gc.toks_cap < prompt_ids.len() {
+                let cap = prompt_ids.len().max(4096);
+                gc.toks_dev = Some(runner.cuda_ctx.alloc_bytes(cap * 4)?);
+                gc.toks_pin = Some(runner.cuda_ctx.alloc_pinned(cap * 4)?);
+                gc.toks_cap = cap;
+            }
+            gc.toks_pin
+                .as_mut()
+                .unwrap()
+                .as_mut_slice()[..nbytes]
+                .copy_from_slice(&inv_bytes);
+            let dev = gc.toks_dev.as_ref().unwrap();
+            dev.upload_async(gc.toks_pin.as_ref().unwrap(), nbytes, &stream)?;
+            toks_ptr = dev.ptr;
+        }
+        // Unrolled prefill graphs: each step embeds toks[iop.pos] (iop advances
+        // via iop_step_bump inside the graph), then runs the full forward pass.
+        // One graph launch replaces ~360 individual kernel launches per token.
+        // Graphs are cached in the Runner and reused across requests.
+        //
+        // The LAST suffix token always stays on the raw path: it is the one
+        // that produces logits/argmax `pending` for decode, and keeping it out
+        // of the graphs also guarantees `pending` is set even when
+        // suffix.len() is an exact multiple of the batch size.
+        let no_pgraph = std::env::var_os("FIREWEB_NO_PREFILL_GRAPH").is_some();
+        let mut gbatch: usize = std::env::var("FIREWEB_PREFILL_GRAPH_BATCH")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(16);
+        // Only tokens before the last are graph-eligible.
+        let graphable = suffix.len().saturating_sub(1);
+        gbatch = gbatch.min(graphable);
         let mut i = 0usize;
-        let pgraph = if gbatch > 0
-            && suffix.len() >= gbatch
-            && std::env::var_os("FIREWEB_NO_PREFILL_GRAPH").is_none()
-        {
-            (|| -> Result<crate::cuda::CudaGraphExec<'_>, String> {
-                stream.begin_capture()?;
-                for _ in 0..gbatch {
-                    kernels.embed_q4_k_iop(
-                        &stream,
-                        runner.engine.x.ptr,
-                        eptr,
-                        prompt_toks_dev.ptr,
-                        runner.engine.iop.ptr,
-                        h_dim,
-                        skip as u32,
-                    )?;
-                    runner.engine.forward_token_no_iop(kernels, &stream)?;
-                    kernels.iop_step_bump(&stream, runner.engine.iop.ptr)?;
+        if gbatch > 0 && !no_pgraph {
+            let mut gc = runner.graph_cache.borrow_mut();
+            // Bulk launches of the gbatch-step graph.
+            let mut bulk_ok = false;
+            if let Some(g) = gc.prefill_graph(
+                gbatch,
+                kernels,
+                &stream,
+                runner,
+                eptr,
+                h_dim,
+                pos + gbatch as u32,
+            ) {
+                bulk_ok = true;
+                while i + gbatch <= graphable {
+                    g.launch(&stream)?;
+                    i += gbatch;
+                    pos += gbatch as u32;
                 }
-                stream.end_capture()
-            })()
-            .ok()
-        } else {
-            None
-        };
-        if let Some(ref g) = pgraph {
-            while i + gbatch <= suffix.len() {
-                g.launch(&stream)?;
-                i += gbatch;
-                pos += gbatch as u32;
+            }
+            // Tail: whatever graphable tokens remain (< gbatch after bulk, or
+            // all of them when the bulk graph was unavailable/too large) go
+            // through a single graph sized exactly to the remainder. Skip the
+            // retry when tail == gbatch and the bulk capture already failed.
+            let tail = graphable - i;
+            if tail > 0 && (tail != gbatch || bulk_ok) {
+                if let Some(gt) = gc.prefill_graph(
+                    tail,
+                    kernels,
+                    &stream,
+                    runner,
+                    eptr,
+                    h_dim,
+                    pos + tail as u32,
+                ) {
+                    gt.launch(&stream)?;
+                    i += tail;
+                    pos += tail as u32;
+                }
             }
         }
         for i in i..suffix.len() {
@@ -1787,10 +2421,10 @@ pub fn generate_prefixed(
                 &stream,
                 runner.engine.x.ptr,
                 eptr,
-                prompt_toks_dev.ptr + (i as u64) * 4,
+                toks_ptr + (pos as u64) * 4,
                 h_dim,
             )?;
-            runner.engine.forward_token_no_iop(kernels, &stream)?;
+            runner.engine.forward_token_no_iop(kernels, &stream, pos + 1)?;
             if i + 1 == suffix.len() {
                 let bans = ngram_bans(&hist, ngram);
                 kernels.rmsnorm(
@@ -1807,6 +2441,7 @@ pub fn generate_prefixed(
                 kernels.iop_step_bump(&stream, runner.engine.iop.ptr)?;
             }
             pos += 1;
+        }
         }
     } else {
         for (i, &tid) in suffix.iter().enumerate() {
@@ -1825,6 +2460,7 @@ pub fn generate_prefixed(
     let profile = std::env::var("FIREWEB_PROFILE").is_ok();
     let mut t_embed = std::time::Duration::ZERO;
     let mut t_step = std::time::Duration::ZERO;
+    let t_decode0 = std::time::Instant::now();
 
     let mut out = Vec::with_capacity(max_new);
 
@@ -1834,7 +2470,10 @@ pub fn generate_prefixed(
     // replay only needs a host write to iop_pinned before launch.
     let h = runner.engine.cfg.hidden_dim;
     let no_graph = std::env::var("FIREWEB_NO_GRAPH").is_ok();
-    let capture_one = |capture_pos: u32| -> Result<crate::cuda::CudaGraphExec<'_>, String> {
+    // counts[] only feed argmax's repetition penalty; skip count_bump launches
+    // entirely when penalty == 1.0 (output is bit-identical).
+    let rep_pen_on = (rep_penalty - 1.0).abs() > 1e-6;
+    let capture_one = |capture_pos: u32| -> Result<CudaGraphExec<'_>, String> {
         stream.begin_capture()?;
         if let Some(eptr) = runner.embd_ptr() {
             kernels.embed_q4_k(&stream, runner.engine.x.ptr, eptr, runner.tok_dev.ptr, h)?;
@@ -1863,7 +2502,9 @@ pub fn generate_prefixed(
             runner.vocab as u32,
             rep_penalty,
         )?;
-        kernels.token_count_bump(&stream, runner.counts_dev.as_ref().unwrap().ptr, runner.tok_dev.ptr)?;
+        if rep_pen_on {
+            kernels.token_count_bump(&stream, runner.counts_dev.as_ref().unwrap().ptr, runner.tok_dev.ptr)?;
+        }
         runner
             .tok_dev
             .download_async_into_pinned(&runner.tok_pin, 8, &stream)?;
@@ -1873,66 +2514,109 @@ pub fn generate_prefixed(
     if !no_graph {
         // N-step unrolled graph (16 or 8 tokens per cuGraphLaunch + single stream.sync!)
         // Eliminates 15/16 (or 7/8) of Windows WDDM submit+fence overhead.
-        let default_batch = if max_new >= 16 { 16 } else if max_new >= 8 { 8 } else { 0 };
+        // 8-step default: halves worst-case EOS overshoot (~200ms -> ~100ms of
+        // dead GPU tail per response) for ~5us/token extra host work.
+        //
+        // All decode graphs are captured lazily ONCE per parameter config and
+        // cached on the Runner: pos/seq_len reach kernels through the iop
+        // pinned->device memcpy node (host rewrites iop_pinned per launch),
+        // tokens through tok_dev/the fused epilogue, bans through ban_pin —
+        // so a replay on a later request (serve mode) is bit-identical and
+        // skips ~10-30ms of re-capture per request.
+        let default_batch = if max_new >= 8 { 8 } else { 0 };
         let graph_batch: usize = std::env::var("FIREWEB_GRAPH_BATCH")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(default_batch);
-        let ring_bytes = graph_batch.max(1) * 4;
-        let ring_dev = ctx.alloc_bytes(ring_bytes)?;
-        let mut ring_pin = ctx.alloc_pinned(ring_bytes)?;
-        let use_pen = (rep_penalty - 1.0).abs() > 1e-6;
-        let graph_n = if ngram == 0 && runner.embd_ptr().is_some() && graph_batch > 0 && graph_batch <= max_new {
-            let edev_ptr = runner.embd_ptr().unwrap();
-            (|| -> Result<crate::cuda::CudaGraphExec<'_>, String> {
-                stream.begin_capture()?;
-                runner.engine.set_iop(&stream, pos, pos + 1)?;
-                for step_i in 0..graph_batch as u32 {
-                    kernels.embed_q4_k(&stream, runner.engine.x.ptr, edev_ptr, runner.tok_dev.ptr, h)?;
-                    runner.engine.forward_token_no_iop(kernels, &stream)?;
-                    kernels.rmsnorm(
-                        &stream,
-                        runner.engine.xb.ptr,
-                        runner.engine.x.ptr,
-                        runner.output_norm_w.ptr,
-                        h,
-                        runner.engine.cfg.rms_eps,
-                    )?;
-                    runner.lm_head_gemv(kernels, &stream, h)?;
-                    runner.tok_dev.zero_async(&stream)?;
-                    kernels.argmax(
-                        &stream,
-                        runner.tok_dev.ptr,
-                        runner.logits.ptr,
-                        runner.counts_dev.as_ref().unwrap().ptr,
-                        runner.ban_dev.ptr,
-                        runner.vocab as u32,
-                        rep_penalty,
-                    )?;
-                    if use_pen {
-                        kernels.token_count_bump(&stream, runner.counts_dev.as_ref().unwrap().ptr, runner.tok_dev.ptr)?;
+        let rep_key = rep_penalty.to_bits();
+        let ngram_zero = ngram == 0;
+        let embd_some = runner.embd_ptr().is_some();
+        let mut gc = runner.graph_cache.borrow_mut();
+        let dec = gc.decode_set(rep_key, graph_batch, ngram_zero);
+
+        // Capture the N-step unrolled graph on first use. The old code also
+        // required graph_batch <= max_new at capture time; that check moves
+        // to the launch guard (`graph_n_active`) so a cached exec captured
+        // under a larger max_new is simply not used for tiny requests.
+        if dec.graph_n.is_none() && ngram_zero && embd_some && graph_batch > 0 {
+            let ring_bytes = graph_batch.max(1) * 4;
+            if dec.ring_dev.is_none() {
+                dec.ring_dev = Some(runner.cuda_ctx.alloc_bytes(ring_bytes)?);
+            }
+            if dec.ring_pin.is_none() {
+                dec.ring_pin = Some(runner.cuda_ctx.alloc_pinned(ring_bytes)?);
+            }
+            if dec.tok_out.is_none() {
+                dec.tok_out = Some(runner.cuda_ctx.alloc_bytes(8)?);
+            }
+            let ring_bytes = graph_batch * 4;
+            let exec = {
+                let ring_dev = dec.ring_dev.as_ref().unwrap();
+                let ring_pin = dec.ring_pin.as_ref().unwrap();
+                let tok_out_ptr = dec.tok_out.as_ref().unwrap().ptr;
+                let ring_ptr = ring_dev.ptr;
+                let edev_ptr = runner.embd_ptr().unwrap();
+                (|| -> Result<CudaGraphExec<'_>, String> {
+                    stream.begin_capture()?;
+                    runner.engine.set_iop(&stream, pos, pos + 1)?;
+                    for step_i in 0..graph_batch as u32 {
+                        kernels.embed_q4_k(&stream, runner.engine.x.ptr, edev_ptr, runner.tok_dev.ptr, h)?;
+                        runner.engine.forward_token_no_iop(kernels, &stream, pos + graph_batch as u32)?;
+                        kernels.rmsnorm(
+                            &stream,
+                            runner.engine.xb.ptr,
+                            runner.engine.x.ptr,
+                            runner.output_norm_w.ptr,
+                            h,
+                            runner.engine.cfg.rms_eps,
+                        )?;
+                        runner.lm_head_gemv(kernels, &stream, h)?;
+                        kernels.argmax(
+                            &stream,
+                            tok_out_ptr,
+                            runner.logits.ptr,
+                            runner.counts_dev.as_ref().unwrap().ptr,
+                            runner.ban_dev.ptr,
+                            runner.vocab as u32,
+                            rep_penalty,
+                        )?;
+                        if rep_pen_on {
+                            kernels.token_count_bump(&stream, runner.counts_dev.as_ref().unwrap().ptr, tok_out_ptr)?;
+                        }
+                        kernels.tok_step_epilogue(
+                            &stream,
+                            tok_out_ptr,
+                            runner.tok_dev.ptr,
+                            ring_ptr,
+                            step_i,
+                            runner.engine.iop.ptr,
+                        )?;
                     }
-                    kernels.store_tok_at(&stream, ring_dev.ptr, runner.tok_dev.ptr, step_i)?;
-                    kernels.iop_step_bump(&stream, runner.engine.iop.ptr)?;
-                }
-                ring_dev.download_async_into_pinned(&ring_pin, ring_bytes, &stream)?;
-                stream.end_capture()
-            })().ok()
-        } else {
-            None
-        };
+                    ring_dev.download_async_into_pinned(ring_pin, ring_bytes, &stream)?;
+                    stream.end_capture()
+                })()
+            };
+            if let Ok(exec) = exec {
+                dec.graph_n = Some(exec);
+            }
+        }
 
         if profile {
             eprintln!(
-                "CUDA graph captured ({}-step unrolled: {})",
-                graph_batch,
-                graph_n.is_some()
+                "CUDA graph {} ({}-step unrolled)",
+                if dec.graph_n.is_some() { "cached/captured" } else { "unavailable" },
+                graph_batch
             );
         }
 
-        if let Some(ref exec_n) = graph_n {
+        let graph_n_active = dec.graph_n.is_some() && graph_batch <= max_new;
+        if graph_n_active {
+            let exec_n = dec.graph_n.as_ref().unwrap();
             // Ensure ban_dev has nban=0 uploaded once before unrolled loop
             runner.ban_dev.upload_async(&runner.ban_pin, 20, &stream)?;
+            // tok_out must start zeroed; the fused epilogue keeps it zeroed
+            // at the end of every graph step (argmax CAS target invariant).
+            dec.tok_out.as_ref().unwrap().zero_async(&stream)?;
             let mut toks = vec![0u32; graph_batch];
             while out.len() + graph_batch <= max_new
                 && (pos + graph_batch as u32) <= runner.engine.cfg.max_seq
@@ -1950,7 +2634,7 @@ pub fn generate_prefixed(
                 runner.engine.write_iop_pinned(pos, pos + 1);
                 exec_n.launch(&stream)?;
                 stream.sync()?;
-                let s = ring_pin.as_mut_slice();
+                let s = dec.ring_pin.as_mut().unwrap().as_mut_slice();
                 for (i, slot) in toks.iter_mut().enumerate() {
                     let b = i * 4;
                     *slot = u32::from_le_bytes([s[b], s[b + 1], s[b + 2], s[b + 3]]);
@@ -1977,8 +2661,122 @@ pub fn generate_prefixed(
             }
         }
 
+        // Remainder graph: the N-step graph leaves < graph_batch tokens, which
+        // capture_one would finish one stream.sync() at a time. A second
+        // unrolled graph sized to exactly the remainder — same fused epilogue
+        // + ring writeback — is captured lazily per remainder size and cached,
+        // so the whole tail costs one launch + one sync.
+        if graph_n_active
+            && pending.is_some()
+            && pending != Some(runner.eos_id)
+            && out.len() < max_new
+        {
+            let rem = max_new - out.len();
+            if rem == 1 {
+                // Only the already-computed pending token remains: emit it
+                // with no further GPU work (its KV slot is already written).
+                let tid = pending.unwrap();
+                out.push(tid);
+                hist.push(tid);
+                pending = None;
+            } else if rem >= 2
+                && rem <= graph_batch
+                && (pos + rem as u32) <= runner.engine.cfg.max_seq
+                && embd_some
+            {
+                let rem_graph = {
+                    let slot = &mut dec.rem[rem];
+                    if slot.is_none() {
+                        let rem_bytes = rem * 4;
+                        if let (Ok(rem_dev), Ok(rem_pin)) = (
+                            runner.cuda_ctx.alloc_bytes(rem_bytes),
+                            runner.cuda_ctx.alloc_pinned(rem_bytes),
+                        ) {
+                            let tok_out_ptr = dec.tok_out.as_ref().unwrap().ptr;
+                            let edev_ptr = runner.embd_ptr().unwrap();
+                            let exec_rem = (|| -> Result<CudaGraphExec<'_>, String> {
+                                stream.begin_capture()?;
+                                runner.engine.set_iop(&stream, pos, pos + 1)?;
+                                for step_i in 0..rem as u32 {
+                                    kernels.embed_q4_k(&stream, runner.engine.x.ptr, edev_ptr, runner.tok_dev.ptr, h)?;
+                                    runner.engine.forward_token_no_iop(kernels, &stream, pos + rem as u32)?;
+                                    kernels.rmsnorm(
+                                        &stream,
+                                        runner.engine.xb.ptr,
+                                        runner.engine.x.ptr,
+                                        runner.output_norm_w.ptr,
+                                        h,
+                                        runner.engine.cfg.rms_eps,
+                                    )?;
+                                    runner.lm_head_gemv(kernels, &stream, h)?;
+                                    kernels.argmax(
+                                        &stream,
+                                        tok_out_ptr,
+                                        runner.logits.ptr,
+                                        runner.counts_dev.as_ref().unwrap().ptr,
+                                        runner.ban_dev.ptr,
+                                        runner.vocab as u32,
+                                        rep_penalty,
+                                    )?;
+                                    if rep_pen_on {
+                                        kernels.token_count_bump(&stream, runner.counts_dev.as_ref().unwrap().ptr, tok_out_ptr)?;
+                                    }
+                                    kernels.tok_step_epilogue(
+                                        &stream,
+                                        tok_out_ptr,
+                                        runner.tok_dev.ptr,
+                                        rem_dev.ptr,
+                                        step_i,
+                                        runner.engine.iop.ptr,
+                                    )?;
+                                }
+                                rem_dev.download_async_into_pinned(&rem_pin, rem_bytes, &stream)?;
+                                stream.end_capture()
+                            })();
+                            if let Ok(exec) = exec_rem {
+                                *slot = Some(RemGraph { exec, dev: rem_dev, pin: rem_pin });
+                            }
+                        }
+                    }
+                    slot.as_mut()
+                };
+                if let Some(rg) = rem_graph {
+                    let tid = pending.unwrap();
+                    out.push(tid);
+                    hist.push(tid);
+                    runner.engine.write_iop_pinned(pos, pos + 1);
+                    rg.exec.launch(&stream)?;
+                    stream.sync()?;
+                    let s = rg.pin.as_mut_slice();
+                    let mut rt = vec![0u32; rem];
+                    for (i, slot) in rt.iter_mut().enumerate() {
+                        let b = i * 4;
+                        *slot = u32::from_le_bytes([s[b], s[b + 1], s[b + 2], s[b + 3]]);
+                    }
+                    pos += rem as u32;
+                    let mut hit_eos = false;
+                    for &nxt in &rt[..rem - 1] {
+                        if nxt == runner.eos_id || out.len() >= max_new {
+                            hit_eos = true;
+                            pending = None;
+                            break;
+                        }
+                        out.push(nxt);
+                        hist.push(nxt);
+                    }
+                    if !hit_eos {
+                        pending = Some(rt[rem - 1]);
+                    }
+                }
+            }
+        }
+
         if out.len() + 1 < max_new && pending.is_some() && pending != Some(runner.eos_id) {
-            if let Ok(exec) = capture_one(pos) {
+            // Single-step graph: captured once per config, replayed per token.
+            if dec.one_step.is_none() {
+                dec.one_step = capture_one(pos).ok();
+            }
+            if let Some(exec) = dec.one_step.as_ref() {
                 while out.len() < max_new && pos < runner.engine.cfg.max_seq {
                     let tid = match pending {
                         Some(t) => t,
@@ -2052,5 +2850,5 @@ pub fn generate_prefixed(
             out.len()
         );
     }
-    Ok((out, pos))
+    Ok((out, pos, t_decode0.elapsed().as_secs_f64()))
 }

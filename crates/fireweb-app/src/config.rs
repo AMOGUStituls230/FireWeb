@@ -38,6 +38,7 @@ pub struct Paths {
     pub data: PathBuf,
     pub models: PathBuf,
     pub backgrounds: PathBuf,
+    pub chats: PathBuf,
     pub config: PathBuf,
     pub mcp: PathBuf,
 }
@@ -49,9 +50,11 @@ impl Paths {
             .join(".FireWeb");
         let _ = std::fs::create_dir_all(data.join("models"));
         let _ = std::fs::create_dir_all(data.join("backgrounds"));
+        let _ = std::fs::create_dir_all(data.join("chats"));
         Self {
             models: data.join("models"),
             backgrounds: data.join("backgrounds"),
+            chats: data.join("chats"),
             config: data.join("config.json"),
             mcp: data.join("mcp.json"),
             data,

@@ -702,8 +702,13 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
                         let row = g * 4 + r;
                         if row < rows as usize {
                             let sb = row * srow + s * 144;
-                            packed[d + r * 128..d + r * 128 + 128].copy_from_slice(&q4[sb + 16..sb + 144]);
-                            packed[d + 512 + r * 16..d + 512 + r * 16 + 16].copy_from_slice(&q4[sb..sb + 16]);
+                            for l in 0..32 {
+                                let dd = d + l * 16 + r * 4;
+                                packed[dd..dd + 4]
+                                    .copy_from_slice(&q4[sb + 16 + l * 4..sb + 16 + l * 4 + 4]);
+                            }
+                            packed[d + 512 + r * 16..d + 512 + r * 16 + 16]
+                                .copy_from_slice(&q4[sb..sb + 16]);
                         }
                     }
                 }
@@ -833,7 +838,7 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         println!("  [PASS] indexed_mrp+batched+rmsnorm_g+rope_i errs=[{ierr:.2e}, {berr:.2e}, {rerr:.2e}, {rperr:.2e}]");
     }
 
-    let test_mod = ctx.load_ptx(PTX_KERNELS)?;
+    let test_mod = ctx.load_ptx(&ptx::all_ptx())?;
     let repack_q4_fwb_mrp = |q4: &[u8], rows: usize, cols: usize| -> Vec<u8> {
         let n_super = cols / 256;
         let srow = n_super * 144;
@@ -847,8 +852,11 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
                     let row = g * 4 + r;
                     if row < rows {
                         let sb = row * srow + s * 144;
-                        packed[d + r * 128..d + r * 128 + 128]
-                            .copy_from_slice(&q4[sb + 16..sb + 144]);
+                        for l in 0..32 {
+                            let dd = d + l * 16 + r * 4;
+                            packed[dd..dd + 4]
+                                .copy_from_slice(&q4[sb + 16 + l * 4..sb + 16 + l * 4 + 4]);
+                        }
                         packed[d + 512 + r * 16..d + 512 + r * 16 + 16]
                             .copy_from_slice(&q4[sb..sb + 16]);
                     }
@@ -1573,11 +1581,19 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
                     }
                 }
                 let mut q4 = [0u8; 576];
-                // Reuse quantize_q4_fwb for exact Q4_FWB packing per row then interleave into mrp
+                // Reuse quantize_q4_fwb for exact Q4_FWB packing per row then
+                // interleave into the lane-major mrp layout (lane l chunk =
+                // rows 0..3 u32s at l*16 + r*4).
+                let bufs: Vec<Vec<u8>> =
+                    (0..4).map(|r| quantize_q4_fwb(&rows4[r])).collect();
+                for l in 0..32 {
+                    for r in 0..4 {
+                        let dd = l * 16 + r * 4;
+                        q4[dd..dd + 4].copy_from_slice(&bufs[r][16 + l * 4..16 + l * 4 + 4]);
+                    }
+                }
                 for r in 0..4 {
-                    let buf = quantize_q4_fwb(&rows4[r]);
-                    q4[r * 128..(r + 1) * 128].copy_from_slice(&buf[16..144]);
-                    q4[512 + r * 16..512 + (r + 1) * 16].copy_from_slice(&buf[0..16]);
+                    q4[512 + r * 16..512 + (r + 1) * 16].copy_from_slice(&bufs[r][0..16]);
                 }
                 packed[g * 576..(g + 1) * 576].copy_from_slice(&q4);
             }
@@ -1661,9 +1677,14 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
                 for r in 0..4 {
                     let row = g * 4 + r;
                     if row < rows {
-                        let sb = &q4_rows[row][s * 144..(s + 1) * 144];
-                        dst[r * 128..(r + 1) * 128].copy_from_slice(&sb[16..144]);
-                        dst[512 + r * 16..512 + (r + 1) * 16].copy_from_slice(&sb[0..16]);
+                        for l in 0..32 {
+                            let dd = l * 16 + r * 4;
+                            dst[dd..dd + 4].copy_from_slice(
+                                &q4_rows[row][s * 144 + 16 + l * 4..s * 144 + 16 + l * 4 + 4],
+                            );
+                        }
+                        dst[512 + r * 16..512 + (r + 1) * 16]
+                            .copy_from_slice(&q4_rows[row][s * 144..s * 144 + 16]);
                     }
                 }
             }
@@ -1873,6 +1894,397 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         let err = max_abs_err(&cpu_out, &gpu_out);
         assert!(err < 1e-5, "PinnedDevBuf rmsnorm err={err}");
         println!("  [PASS] PinnedDevBuf UVA      max_abs_err = {err:.2e}");
+    }
+
+    // 25. vec_add_f32 + vec_copy_f32 + weighted_add_f32 (n=1030: v4 path + scalar tail)
+    {
+        let n = 1030usize;
+        let a: Vec<f32> = (0..n).map(|i| ((i % 41) as f32 - 20.0) * 0.1).collect();
+        let b: Vec<f32> = (0..n).map(|i| ((i % 37) as f32 - 18.0) * 0.08).collect();
+        let cpu_add: Vec<f32> = a.iter().zip(b.iter()).map(|(&x, &y)| x + y).collect();
+
+        let d_a = ctx.upload_f32(&a)?;
+        let d_b = ctx.upload_f32(&b)?;
+        let d_out = ctx.alloc_f32(n)?;
+        kernels.vec_add(&stream, d_out.ptr, d_a.ptr, d_b.ptr, n as u32)?;
+        stream.sync()?;
+        let gpu_add = d_out.download_f32(n)?;
+        let aerr = max_abs_err(&cpu_add, &gpu_add);
+        assert!(aerr < 1e-6, "vec_add_f32 err={aerr}");
+
+        // vec_copy_f32: exact copy
+        d_out.upload_f32_into(&vec![f32::NAN; n])?;
+        kernels.vec_copy(&stream, d_out.ptr, d_a.ptr, n as u32)?;
+        stream.sync()?;
+        let gpu_copy = d_out.download_f32(n)?;
+        let cerr = max_abs_err(&a, &gpu_copy);
+        assert!(cerr == 0.0, "vec_copy_f32 err={cerr}");
+
+        // weighted_add_f32: out += w * src  (out pre-filled)
+        let src: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.07).collect();
+        let init: Vec<f32> = (0..n).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+        let wgt = 0.37f32;
+        let cpu_w: Vec<f32> = init
+            .iter()
+            .zip(src.iter())
+            .map(|(&o, &s)| wgt.mul_add(s, o))
+            .collect();
+        d_out.upload_f32_into(&init)?;
+        let d_src = ctx.upload_f32(&src)?;
+        kernels.weighted_add(&stream, d_out.ptr, d_src.ptr, wgt, n as u32)?;
+        stream.sync()?;
+        let gpu_w = d_out.download_f32(n)?;
+        let werr = max_abs_err(&cpu_w, &gpu_w);
+        assert!(werr < 1e-6, "weighted_add_f32 err={werr}");
+        println!("  [PASS] vec_add+copy+w_add   add={aerr:.2e} copy={cerr:.2e} w={werr:.2e}");
+    }
+
+    // 26. token_count_bump + iop_step_bump + store_tok_at (exact integer kernels)
+    {
+        let tok = 77u32;
+        let packed = (0x4000_0000u64 << 32) | ((!tok) as u64);
+        let d_tok = ctx.upload_bytes(&packed.to_le_bytes())?;
+        let d_counts = ctx.alloc_bytes(128 * 4)?;
+        d_counts.zero()?;
+        kernels.token_count_bump(&stream, d_counts.ptr, d_tok.ptr)?;
+        kernels.token_count_bump(&stream, d_counts.ptr, d_tok.ptr)?;
+        stream.sync()?;
+        let counts = d_counts.download_u32(128)?;
+        assert_eq!(counts[tok as usize], 2, "token_count_bump counts[{tok}]");
+        assert!(counts.iter().enumerate().all(|(i, &c)| i == tok as usize || c == 0),
+            "token_count_bump touched wrong slot");
+
+        // iop_step_bump: pos and seq_len both += 1
+        let d_iop = ctx.upload_bytes(&(10u64 | (11u64 << 32)).to_le_bytes())?;
+        kernels.iop_step_bump(&stream, d_iop.ptr)?;
+        kernels.iop_step_bump(&stream, d_iop.ptr)?;
+        stream.sync()?;
+        let iop = d_iop.download_u32(2)?;
+        assert_eq!(iop, vec![12, 13], "iop_step_bump expected [12,13], got {iop:?}");
+
+        // store_tok_at: ring[idx] = !u32(tok_dev); tok_dev holds !tok -> ring gets tok
+        let d_ring = ctx.alloc_bytes(8 * 4)?;
+        d_ring.zero()?;
+        let d_tdev = ctx.upload_bytes(&(!tok).to_le_bytes())?;
+        kernels.store_tok_at(&stream, d_ring.ptr, d_tdev.ptr, 5)?;
+        stream.sync()?;
+        let ring = d_ring.download_u32(8)?;
+        assert_eq!(ring[5], tok, "store_tok_at ring[5] expected {tok}, got {}", ring[5]);
+        assert!(ring.iter().enumerate().all(|(i, &v)| i == 5 || v == 0),
+            "store_tok_at touched wrong slot");
+        println!("  [PASS] token_count+iop_bump+store_tok tok={tok} iop={iop:?}");
+    }
+
+    // 27. tok_step_epilogue (fused): src->tok_dev, ring[idx]=tok, src=0, iop+=1
+    {
+        let tok = 123u32;
+        let packed = (0x4000_0000u64 << 32) | ((!tok) as u64);
+        let d_src = ctx.upload_bytes(&packed.to_le_bytes())?;
+        let d_tdev = ctx.alloc_bytes(8)?;
+        d_tdev.zero()?;
+        let d_ring = ctx.alloc_bytes(8 * 4)?;
+        d_ring.zero()?;
+        let d_iop = ctx.upload_bytes(&(20u64 | (21u64 << 32)).to_le_bytes())?;
+
+        kernels.tok_step_epilogue(&stream, d_src.ptr, d_tdev.ptr, d_ring.ptr, 2, d_iop.ptr)?;
+        stream.sync()?;
+
+        assert_eq!(d_src.download_u32(2)?, vec![0, 0], "epilogue did not reset src");
+        assert_eq!(d_tdev.download_u32(2)?, vec![(packed & 0xffff_ffff) as u32, (packed >> 32) as u32],
+            "epilogue tok_dev mismatch");
+        let ring = d_ring.download_u32(8)?;
+        assert_eq!(ring[2], tok, "epilogue ring[2] expected {tok}, got {}", ring[2]);
+        assert!(ring.iter().enumerate().all(|(i, &v)| i == 2 || v == 0),
+            "epilogue touched wrong ring slot");
+        assert_eq!(d_iop.download_u32(2)?, vec![21, 22], "epilogue iop bump");
+        println!("  [PASS] tok_step_epilogue     tok={tok} iop=[21,22]");
+    }
+
+    // 28. embed_q4_k_f32 + embed_q4_k_iop + iop_step_bump (raw Q4_K, 144B/256 elems)
+    {
+        let rows = 8usize;
+        let cols = 512usize;
+        let nb = cols / 256; // 2 superblocks per row
+
+        // Deterministic pseudo-random Q4_K blocks; d/dmin kept small+finite.
+        let mut wq4k = vec![0u8; rows * nb * 144];
+        let mut st = 0x9E3779B97F4A7C15u64;
+        for row in 0..rows {
+            for s in 0..nb {
+                let blk = &mut wq4k[(row * nb + s) * 144..(row * nb + s + 1) * 144];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.02 + row as f32 * 0.001).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(0.008).to_le_bytes());
+                for b in blk[4..].iter_mut() {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    *b = (st >> 32) as u8;
+                }
+            }
+        }
+        let cpu_embed = |tok: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; cols];
+            for s in 0..nb {
+                dequant::dequant_q4_k_block(
+                    &wq4k[(tok * nb + s) * 144..(tok * nb + s + 1) * 144],
+                    &mut out[s * 256..(s + 1) * 256],
+                );
+            }
+            out
+        };
+
+        let d_w = ctx.upload_bytes(&wq4k)?;
+
+        // embed_q4_k_f32: tok_dev u32 = !tok
+        let tok = 5usize;
+        let d_tok = ctx.upload_bytes(&(!(tok as u32)).to_le_bytes())?;
+        let d_out = ctx.alloc_f32(cols)?;
+        kernels.embed_q4_k(&stream, d_out.ptr, d_w.ptr, d_tok.ptr, cols as u32)?;
+        stream.sync()?;
+        let gpu_out = d_out.download_f32(cols)?;
+        let err = max_abs_err(&cpu_embed(tok), &gpu_out);
+        assert!(err < 1e-6, "embed_q4_k_f32 err={err}");
+
+        // embed_q4_k_iop: toks[iop.pos - base], inverted u32 ids; iop advances via bump
+        let toks = [1u32, 2, 3, 4];
+        let toks_inv: Vec<u8> = toks.iter().flat_map(|t| (!t).to_le_bytes()).collect();
+        let d_toks = ctx.upload_bytes(&toks_inv)?;
+        let base = 5u32;
+        let d_iop = ctx.upload_bytes(&(7u64 | (9u64 << 32)).to_le_bytes())?; // pos=7 -> idx=2 -> tok 33
+        kernels.embed_q4_k_iop(&stream, d_out.ptr, d_w.ptr, d_toks.ptr, d_iop.ptr, cols as u32, base)?;
+        stream.sync()?;
+        let gpu_out = d_out.download_f32(cols)?;
+        let err1 = max_abs_err(&cpu_embed(3), &gpu_out);
+        assert!(err1 < 1e-6, "embed_q4_k_iop pos7 err={err1}");
+
+        // bump iop -> pos=8 -> idx=3 -> tok 44; also verifies iop_step_bump on real iop
+        kernels.iop_step_bump(&stream, d_iop.ptr)?;
+        kernels.embed_q4_k_iop(&stream, d_out.ptr, d_w.ptr, d_toks.ptr, d_iop.ptr, cols as u32, base)?;
+        stream.sync()?;
+        let gpu_out = d_out.download_f32(cols)?;
+        let err2 = max_abs_err(&cpu_embed(4), &gpu_out);
+        assert!(err2 < 1e-6, "embed_q4_k_iop pos8 err={err2}");
+        assert_eq!(d_iop.download_u32(2)?, vec![8, 10], "iop after bump");
+        println!("  [PASS] embed_q4_k_f32+iop    f32={err:.2e} iop1={err1:.2e} iop2={err2:.2e}");
+    }
+
+    // 29. quant_gemv_q4_fwb_mrp_splitk_add (FIREWEB_SPLITK path), split_k = 2 and 4
+    {
+        for &split_k in &[2u32, 4] {
+            let rows = 64u32;
+            let cols = 512u32;
+            let w_f32: Vec<f32> = (0..(rows * cols) as usize)
+                .map(|i| ((i * 7 + 3) % 19) as f32 * 0.02 - 0.18)
+                .collect();
+            let x: Vec<f32> = (0..cols as usize)
+                .map(|i| ((i * 13 + 5) % 23) as f32 * 0.04 - 0.44)
+                .collect();
+            let init: Vec<f32> = (0..rows as usize)
+                .map(|r| ((r % 11) as f32 - 5.0) * 0.3)
+                .collect();
+            let q4 = quantize_q4_fwb(&w_f32);
+            let w_deq = dequantize_q4_fwb(&q4, (rows * cols) as usize);
+            let packed = repack_q4_fwb_mrp(&q4, rows as usize, cols as usize);
+            let mut cpu_y = init.clone();
+            for r in 0..rows as usize {
+                cpu_y[r] += w_deq[r * cols as usize..(r + 1) * cols as usize]
+                    .iter()
+                    .zip(&x)
+                    .map(|(&a, &b)| a * b)
+                    .sum::<f32>();
+            }
+
+            let d_w = ctx.upload_bytes(&packed)?;
+            let d_x = ctx.upload_f32(&x)?;
+            let d_y = ctx.alloc_f32(rows as usize)?;
+            d_y.upload_f32_into(&init)?;
+            kernels.gemv_q4_fwb_mrp_splitk_add(
+                &stream, d_y.ptr, d_w.ptr, d_x.ptr, rows, cols, split_k,
+            )?;
+            stream.sync()?;
+            let gpu_y = d_y.download_f32(rows as usize)?;
+            let err = max_abs_err(&cpu_y, &gpu_y);
+            assert!(err < 0.05, "splitk_add sk={split_k} err={err}");
+            println!("  [PASS] gemv_splitk_add      split_k={split_k} max_abs_err = {err:.2e}");
+        }
+    }
+
+    // 30. rmsnorm_rows_f32 (batched, strided) + vec_copy already covered above
+    {
+        let n = 1030usize; // v4 + tail, smem path (n <= 4096)
+        let m = 3usize;
+        let xs = 1100usize; // xs*4 % 16 == 0 (v4 alignment)
+        let ys = 1052usize; // ys*4 % 16 == 0
+        let eps = 1e-5f32;
+        let x: Vec<f32> = (0..m * xs)
+            .map(|i| ((i % 43) as f32 - 21.0) * 0.04)
+            .collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + (i % 13) as f32 * 0.1).collect();
+
+        let mut cpu_out = vec![0.0f32; m * ys];
+        for r in 0..m {
+            let row = &x[r * xs..r * xs + n];
+            let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / (n as f32);
+            let inv_rms = 1.0 / (mean_sq + eps).sqrt();
+            for i in 0..n {
+                cpu_out[r * ys + i] = row[i] * inv_rms * w[i];
+            }
+        }
+
+        let d_x = ctx.upload_f32(&x)?;
+        let d_w = ctx.upload_f32(&w)?;
+        let d_out = ctx.alloc_f32(m * ys)?;
+        d_out.zero()?;
+        kernels.rmsnorm_rows(
+            &stream, d_out.ptr, d_x.ptr, d_w.ptr,
+            n as u32, eps, m as u32, xs as u32, ys as u32,
+        )?;
+        stream.sync()?;
+        let gpu_out = d_out.download_f32(m * ys)?;
+        // compare only the written n elements per row (rest stays 0)
+        let mut err = 0.0f32;
+        for r in 0..m {
+            err = err.max(max_abs_err(&cpu_out[r * ys..r * ys + n], &gpu_out[r * ys..r * ys + n]));
+        }
+        assert!(err < 1e-4, "rmsnorm_rows_f32 err={err}");
+        println!("  [PASS] rmsnorm_rows_f32    m={m} n={n} max_abs_err = {err:.2e}");
+    }
+
+    // 31. gemm_q4_fwb_mrp_m{4,8,16} batched prefill GEMM vs CPU dequant reference
+    {
+        let rows = 64u32;
+        let cols = 512u32;
+        for &(mk, m) in &[(4u32, 3u32), (8, 5), (16, 9)] {
+            let w_f32: Vec<f32> = (0..(rows * cols) as usize)
+                .map(|i| ((i * 7 + 3 + mk as usize) % 19) as f32 * 0.02 - 0.18)
+                .collect();
+            // x buffer sized for the full unrolled M (padded tokens are read but not stored)
+            let x: Vec<f32> = (0..(mk as usize * cols as usize))
+                .map(|i| ((i * 13 + 5) % 23) as f32 * 0.04 - 0.44)
+                .collect();
+            let q4 = quantize_q4_fwb(&w_f32);
+            let w_deq = dequantize_q4_fwb(&q4, (rows * cols) as usize);
+            let packed = repack_q4_fwb_mrp(&q4, rows as usize, cols as usize);
+
+            let mut cpu_y = vec![0.0f32; (m as usize) * (rows as usize)];
+            for t in 0..m as usize {
+                for r in 0..rows as usize {
+                    cpu_y[t * rows as usize + r] = w_deq
+                        [r * cols as usize..(r + 1) * cols as usize]
+                        .iter()
+                        .zip(&x[t * cols as usize..(t + 1) * cols as usize])
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                }
+            }
+
+            let d_w = ctx.upload_bytes(&packed)?;
+            let d_x = ctx.upload_f32(&x)?;
+            let d_y = ctx.alloc_f32((mk as usize) * (rows as usize))?;
+            d_y.zero()?;
+            kernels.gemm_q4_fwb_mrp_batch(
+                &stream, mk, d_y.ptr, d_w.ptr, d_x.ptr,
+                rows, cols, 0, m,
+                rows as u64, cols as u64, rows as u64,
+            )?;
+            stream.sync()?;
+            let gpu_y = d_y.download_f32((mk as usize) * (rows as usize))?;
+            let mut err = 0.0f32;
+            for t in 0..m as usize {
+                err = err.max(max_abs_err(
+                    &cpu_y[t * rows as usize..(t + 1) * rows as usize],
+                    &gpu_y[t * rows as usize..(t + 1) * rows as usize],
+                ));
+            }
+            assert!(err < 1e-3, "gemm_m{mk} m={m} err={err}");
+            println!("  [PASS] gemm_q4_fwb_mrp_m{mk:<2} m={m:<2} max_abs_err = {err:.2e}");
+        }
+    }
+
+    // 32. quant_gemv_q4_fwb_mrp_swiglu: fused SwiGLU->wdown must be BIT-EXACT
+    //     vs swiglu_f32 + quant_gemv_q4_fwb_mrp (same approx ops, same order).
+    {
+        let rows = 64u32;
+        let cols = 512u32; // n_super = 2
+        let w_f32: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| ((i * 7 + 3) % 19) as f32 * 0.02 - 0.18)
+            .collect();
+        let gate: Vec<f32> = (0..cols as usize)
+            .map(|i| ((i * 13 + 5) % 23) as f32 * 0.04 - 2.0)
+            .collect();
+        let up: Vec<f32> = (0..cols as usize)
+            .map(|i| ((i * 17 + 1) % 29) as f32 * 0.03 - 1.5)
+            .collect();
+        let q4 = quantize_q4_fwb(&w_f32);
+        let packed = repack_q4_fwb_mrp(&q4, rows as usize, cols as usize);
+
+        let d_w = ctx.upload_bytes(&packed)?;
+        let d_gate = ctx.upload_f32(&gate)?;
+        let d_up = ctx.upload_f32(&up)?;
+        // reference: materialize swiglu output, then plain mrp GEMV
+        let d_swi = ctx.alloc_f32(cols as usize)?;
+        kernels.swiglu(&stream, d_swi.ptr, d_gate.ptr, d_up.ptr, cols)?;
+        let d_y_ref = ctx.alloc_f32(rows as usize)?;
+        kernels.gemv_q4_fwb_mrp(&stream, d_y_ref.ptr, d_w.ptr, d_swi.ptr, rows, cols, 0)?;
+        // fused: swiglu inside the GEMV x-path
+        let d_y = ctx.alloc_f32(rows as usize)?;
+        kernels.gemv_q4_fwb_mrp_swiglu(
+            &stream, d_y.ptr, d_w.ptr, d_gate.ptr, d_up.ptr, rows, cols, 0,
+        )?;
+        stream.sync()?;
+        let y_ref = d_y_ref.download_f32(rows as usize)?;
+        let y_fused = d_y.download_f32(rows as usize)?;
+        let err = max_abs_err(&y_ref, &y_fused);
+        assert!(err == 0.0, "swiglu-mrp vs swiglu+mrp not bit-exact: err={err}");
+        println!("  [PASS] gemv_mrp_swiglu      max_abs_err = {err:.2e} (bit-exact)");
+    }
+
+    // 33. quant_gemv_q4_fwb_mrp_dp4a_batch (batched prefill dp4a) vs per-token
+    //     quantize_q8_1 + dp4a GEMV — must be BIT-EXACT per token.
+    {
+        let rows = 64u32;
+        let cols = 512u32;
+        let m = 2u32;
+        let qx_bpt = ((cols / 256) * 512) as u64;
+        let w_f32: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| ((i * 7 + 3) % 19) as f32 * 0.02 - 0.18)
+            .collect();
+        let x: Vec<f32> = (0..(m as usize * cols as usize))
+            .map(|i| ((i * 13 + 5) % 23) as f32 * 0.04 - 0.44)
+            .collect();
+        let q4 = quantize_q4_fwb(&w_f32);
+        let packed = repack_q4_fwb_mrp(&q4, rows as usize, cols as usize);
+
+        let d_w = ctx.upload_bytes(&packed)?;
+        let d_x = ctx.upload_f32(&x)?;
+        // batched: one quantize + one dp4a_batch GEMM for m tokens
+        let d_qx_b = ctx.alloc_bytes((m as usize * qx_bpt as usize))?;
+        kernels.quantize_q8_1(
+            &stream, d_qx_b.ptr, d_x.ptr, cols, m, qx_bpt, (cols * 4) as u64,
+        )?;
+        let d_y_b = ctx.alloc_f32((m as usize * rows as usize))?;
+        kernels.gemv_q4_fwb_mrp_dp4a_batch(
+            &stream, d_y_b.ptr, d_w.ptr, d_qx_b.ptr, rows, cols, 0, m,
+            (rows * 4) as u64, qx_bpt, 0,
+        )?;
+        // reference: per-token quantize + dp4a
+        let d_qx1 = ctx.alloc_bytes(qx_bpt as usize)?;
+        let mut y_ref = vec![0.0f32; (m as usize * rows as usize)];
+        for t in 0..m as usize {
+            let xt = d_x.ptr + (t * cols as usize * 4) as u64;
+            kernels.quantize_q8_1(&stream, d_qx1.ptr, xt, cols, 1, 0, 0)?;
+            let yt = ctx.alloc_f32(rows as usize)?;
+            kernels.gemv_q4_fwb_mrp_dp4a(
+                &stream, yt.ptr, d_w.ptr, d_qx1.ptr, rows, cols, 0,
+            )?;
+            let row = yt.download_f32(rows as usize)?;
+            y_ref[t * rows as usize..(t + 1) * rows as usize].copy_from_slice(&row);
+        }
+        stream.sync()?;
+        let y_b = d_y_b.download_f32((m as usize * rows as usize))?;
+        let err = max_abs_err(&y_ref, &y_b);
+        assert!(err == 0.0, "dp4a_batch vs per-token dp4a not bit-exact: err={err}");
+        println!("  [PASS] gemv_dp4a_batch     m={m} max_abs_err = {err:.2e} (bit-exact)");
     }
 
     Ok(())
@@ -2168,7 +2580,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         ctx.info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     );
     let t_jit = Instant::now();
-    let module = ctx.load_ptx(PTX_KERNELS)?;
+    let module = ctx.load_ptx(&ptx::all_ptx())?;
     let kernels = Kernels::from_module(&module)?;
     println!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
@@ -2229,7 +2641,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         ctx.info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     );
     let t_jit = Instant::now();
-    let module = ctx.load_ptx(PTX_KERNELS)?;
+    let module = ctx.load_ptx(&ptx::all_ptx())?;
     let kernels = Kernels::from_module(&module)?;
     eprintln!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
@@ -2339,7 +2751,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     0
                 };
                 match run::generate_prefixed(&ctx, &kernels, &runner, &ids, skip, max_new, rep_penalty, ngram) {
-                    Ok((r#gen, kv_len)) => {
+                    Ok((r#gen, kv_len, decode_s)) => {
                         // KV now holds `ids` fully plus the leading generated
                         // tokens that were embedded before the loop ended.
                         kv_valid.clear();
@@ -2347,9 +2759,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                         let embedded = (kv_len as usize).saturating_sub(ids.len());
                         kv_valid.extend(r#gen.iter().take(embedded));
                         kv_valid_len = kv_valid.len();
-                        let mut line_out = String::with_capacity(r#gen.len() * 8 + 16);
+                        let tps = if decode_s > 0.0 {
+                            r#gen.len() as f64 / decode_s
+                        } else {
+                            0.0
+                        };
+                        let mut line_out = String::with_capacity(r#gen.len() * 8 + 24);
                         line_out.push_str("OK ");
                         line_out.push_str(&r#gen.len().to_string());
+                        line_out.push(' ');
+                        line_out.push_str(&format!("{tps:.2}"));
                         for t in &r#gen {
                             line_out.push(' ');
                             line_out.push_str(&t.to_string());
@@ -2375,7 +2794,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 // Usage: kern-rust-cuda repro-gqaq8 [seq_csv] [splits_csv] [hd]
 fn repro_gqa_q8(args: &[String]) -> Result<(), String> {
     let ctx = CudaContext::new(0)?;
-    let module = ctx.load_ptx(PTX_KERNELS)?;
+    let module = ctx.load_ptx(&ptx::all_ptx())?;
     let kernels = Kernels::from_module(&module)?;
     let stream = ctx.create_stream()?;
 
@@ -2516,7 +2935,7 @@ fn main() -> Result<(), String> {
     );
 
     let t_jit = Instant::now();
-    let module = ctx.load_ptx(PTX_KERNELS)?;
+    let module = ctx.load_ptx(&ptx::all_ptx())?;
     let kernels = Kernels::from_module(&module)?;
     println!(
         "PTX JIT compiled 10 kernels to sm_86 SASS in {:.2} ms\n",

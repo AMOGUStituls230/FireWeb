@@ -8,6 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use fireweb_app::config::{Config, Paths};
@@ -25,7 +26,7 @@ use fireweb_app::tools::{
 
 enum Msg {
     Status(String),
-    ChatDone(Result<(String, Option<f64>), String>),
+    ChatDone { sid: String, res: Result<(String, Option<f64>), String> },
     AgentLog(String),
     AgentDone,
     ModelOpDone(Result<PathBuf, String>),
@@ -43,6 +44,7 @@ enum Msg {
 
 enum Job {
     Chat {
+        sid: String,
         model: PathBuf,
         history: Vec<ChatMsg>,
         max_tokens: u32,
@@ -55,12 +57,53 @@ enum Job {
         mode: String,
         max_steps: u32,
         mcp_tools: Vec<McpToolEntry>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
         ui: Sender<Msg>,
     },
 }
 
 struct Worker {
     toks: HashMap<String, SharedTokenizer>,
+    serve: Option<gen::ServeProcess>,
+    serve_seq: u32,
+}
+
+impl Worker {
+    /// Generate via persistent `kern serve` process (model stays loaded,
+    /// KV prefix is reused across turns). Respawns if model/ctx changes.
+    fn generate(&mut self, model: &PathBuf, ids: &[u32], max_tokens: u32) -> Result<gen::GenOutput, String> {
+        let need_seq = std::cmp::max(512, ids.len() as u32 + max_tokens + 64);
+        let need_respawn = match &self.serve {
+            Some(s) => s.model != *model || need_seq > self.serve_seq,
+            None => true,
+        };
+        if need_respawn {
+            self.serve = None; // Drop kills the old process
+            let s = gen::ServeProcess::spawn(model, need_seq)?;
+            self.serve_seq = need_seq;
+            self.serve = Some(s);
+        }
+        let first = self.serve.as_mut().unwrap().request(ids, max_tokens);
+        let (gen_ids, tok_per_s) = match first {
+            Ok(v) => v,
+            Err(e) => {
+                if gen::was_stopped() {
+                    return Err(format!("stopped: {e}"));
+                }
+                // serve died (crashed) — respawn once and retry
+                self.serve = None;
+                let s = gen::ServeProcess::spawn(model, need_seq)?;
+                self.serve_seq = need_seq;
+                self.serve = Some(s);
+                self.serve.as_mut().unwrap().request(ids, max_tokens).map_err(|e2| format!("{e}; retry: {e2}"))?
+            }
+        };
+        Ok(gen::GenOutput {
+            gen_ids,
+            raw: String::new(),
+            tok_per_s,
+        })
+    }
 }
 
 // Persistent worker thread created in App::new.
@@ -87,10 +130,13 @@ fn spawn_worker() -> WorkerHandle {
     std::thread::spawn(move || {
         let mut w = Worker {
             toks: HashMap::new(),
+            serve: None,
+            serve_seq: 0,
         };
         while let Ok(job) = rx.recv() {
             match job {
                 Job::Chat {
+                    sid,
                     model,
                     history,
                     max_tokens,
@@ -102,11 +148,11 @@ fn spawn_worker() -> WorkerHandle {
                         if ids.is_empty() {
                             return Err("empty prompt ids".into());
                         }
-                        let out = gen::generate(&model, &ids, max_tokens)?;
+                        let out = w.generate(&model, &ids, max_tokens)?;
                         let text = tok.decode(&out.gen_ids, true);
                         Ok((text, out.tok_per_s))
                     })();
-                    let _ = ui.send(Msg::ChatDone(res));
+                    let _ = ui.send(Msg::ChatDone { sid, res });
                 }
                 Job::Agent {
                     model,
@@ -115,9 +161,10 @@ fn spawn_worker() -> WorkerHandle {
                     mode,
                     max_steps,
                     mcp_tools,
+                    cancel,
                     ui,
                 } => {
-                    run_agent(&mut w, &model, &task, &workdir, &mode, max_steps, &mcp_tools, &ui);
+                    run_agent(&mut w, &model, &task, &workdir, &mode, max_steps, &mcp_tools, &cancel, &ui);
                     let _ = ui.send(Msg::AgentDone);
                 }
             }
@@ -138,6 +185,7 @@ fn run_agent(
     mode: &str,
     max_steps: u32,
     mcp_tools: &[McpToolEntry],
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
     ui: &Sender<Msg>,
 ) {
     let tool_names: Vec<String> = tools::LOCAL_TOOL_NAMES
@@ -159,13 +207,17 @@ fn run_agent(
 
     let mut finished = false;
     for step in 0..max_steps {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            log(ui, "\n(stopped by user)".to_string());
+            break;
+        }
         let res: Result<bool, String> = (|| {
             let tok = w.tok(model)?;
             let ids = tok.chat_template_ids(&history, true, false);
             if ids.is_empty() {
                 return Err("empty prompt ids".into());
             }
-            let out = gen::generate(model, &ids, 700)?;
+            let out = w.generate(model, &ids, 700)?;
             let text = tok.decode(&out.gen_ids, true);
 
             // append assistant + show tail of history
@@ -257,6 +309,76 @@ enum Tab {
     Settings,
 }
 
+// ---------------------------------------------------------------------------
+// chat sessions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ChatEntry {
+    role: String,
+    content: String,
+    #[serde(default)]
+    tok_s: Option<f64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ChatSession {
+    id: String,
+    title: String,
+    #[serde(default)]
+    msgs: Vec<ChatEntry>,
+    #[serde(skip)]
+    busy: bool,
+}
+
+impl ChatSession {
+    fn new() -> Self {
+        Self {
+            id: format!("chat-{}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)),
+            title: "New chat".into(),
+            msgs: Vec::new(),
+            busy: false,
+        }
+    }
+
+    fn path(&self, dir: &std::path::Path) -> PathBuf {
+        dir.join(format!("{}.json", self.id))
+    }
+
+    fn save(&self, dir: &std::path::Path) {
+        if let Ok(s) = serde_json::to_string(self) {
+            let _ = std::fs::write(self.path(dir), s);
+        }
+    }
+
+    fn load_all(dir: &std::path::Path) -> Vec<Self> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(s) = std::fs::read_to_string(&p) {
+                    if let Ok(sess) = serde_json::from_str::<ChatSession>(&s) {
+                        out.push(sess);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.reverse(); // newest first
+        out
+    }
+
+    fn delete(&self, dir: &std::path::Path) {
+        let _ = std::fs::remove_file(self.path(dir));
+    }
+}
+
 struct McpServerUi {
     cfg: McpServerCfg,
     status: String, // "starting" | "ok (N tools)" | "error: ..."
@@ -276,15 +398,19 @@ struct App {
     model_filter: String,
 
     // chat
-    chat: Vec<(String, String)>, // (role, content)
+    sessions: Vec<ChatSession>,
+    active_chat: usize,
     chat_input: String,
     chat_busy: bool,
+    pending_files: Vec<(String, String)>, // (name, content)
     last_tok_s: Option<f64>,
+    chat_rename: Option<usize>, // session idx being renamed
 
     // agent
     agent_task: String,
     agent_log: String,
     agent_busy: bool,
+    agent_cancel: Arc<std::sync::atomic::AtomicBool>,
     pending_approvals: Vec<(String, Sender<bool>)>,
 
     // mcp
@@ -318,34 +444,106 @@ struct App {
 // themes
 // ---------------------------------------------------------------------------
 
-fn theme_colors(name: &str) -> (egui::Color32, egui::Color32, egui::Color32, egui::Color32) {
-    // (bg, panel, fg, muted)
+#[derive(Clone, Copy)]
+struct Theme {
+    name: &'static str,
+    bg: egui::Color32,        // window background
+    panel: egui::Color32,     // panels / cards
+    sidebar: egui::Color32,   // sidebar bg
+    fg: egui::Color32,        // primary text
+    muted: egui::Color32,     // secondary text
+    faint: egui::Color32,     // hints / placeholders
+    border: egui::Color32,    // strokes / separators
+    accent: egui::Color32,    // default accent
+    user_bubble: egui::Color32,
+    bot_bubble: egui::Color32,
+    code_bg: egui::Color32,
+    dark: bool,
+}
+
+fn theme(name: &str) -> Theme {
+    let c = |r: u8, g: u8, b: u8| egui::Color32::from_rgb(r, g, b);
     match name {
-        "light" => (
-            egui::Color32::from_rgb(0xf6, 0xf7, 0xfb),
-            egui::Color32::from_rgb(0xff, 0xff, 0xff),
-            egui::Color32::from_rgb(0x1c, 0x21, 0x30),
-            egui::Color32::from_rgb(0x5b, 0x64, 0x78),
-        ),
-        "midnight" => (
-            egui::Color32::from_rgb(0x0a, 0x0e, 0x1a),
-            egui::Color32::from_rgb(0x10, 0x18, 0x30),
-            egui::Color32::from_rgb(0xdb, 0xe4, 0xff),
-            egui::Color32::from_rgb(0x7f, 0x8d, 0xb3),
-        ),
-        "forest" => (
-            egui::Color32::from_rgb(0x0c, 0x15, 0x12),
-            egui::Color32::from_rgb(0x13, 0x20, 0x19),
-            egui::Color32::from_rgb(0xd8, 0xf0, 0xe4),
-            egui::Color32::from_rgb(0x7b, 0xa3, 0x94),
-        ),
-        _ => (
-            egui::Color32::from_rgb(0x0f, 0x11, 0x15),
-            egui::Color32::from_rgb(0x17, 0x1a, 0x21),
-            egui::Color32::from_rgb(0xe6, 0xe8, 0xee),
-            egui::Color32::from_rgb(0x8b, 0x93, 0xa7),
-        ),
+        "light" => Theme {
+            name: "light",
+            bg: c(0xf4, 0xf5, 0xf9),
+            panel: c(0xff, 0xff, 0xff),
+            sidebar: c(0xeb, 0xec, 0xf2),
+            fg: c(0x1d, 0x22, 0x32),
+            muted: c(0x55, 0x5f, 0x75),
+            faint: c(0x94, 0x9c, 0xae),
+            border: c(0xd8, 0xda, 0xe4),
+            accent: c(0x4a, 0x55, 0xe0),
+            user_bubble: c(0xe3, 0xe5, 0xff),
+            bot_bubble: c(0xf7, 0xf7, 0xf7),
+            code_bg: c(0xee, 0xef, 0xf5),
+            dark: false,
+        },
+        "midnight" => Theme {
+            name: "midnight",
+            bg: c(0x07, 0x0c, 0x18),
+            panel: c(0x0e, 0x16, 0x2b),
+            sidebar: c(0x0a, 0x12, 0x22),
+            fg: c(0xdc, 0xe6, 0xff),
+            muted: c(0x7f, 0x8d, 0xb3),
+            faint: c(0x4d, 0x58, 0x7a),
+            border: c(0x1e, 0x2b, 0x4a),
+            accent: c(0x4d, 0xa3, 0xff),
+            user_bubble: c(0x1b, 0x3a, 0x6b),
+            bot_bubble: c(0x14, 0x20, 0x38),
+            code_bg: c(0x0a, 0x12, 0x24),
+            dark: true,
+        },
+        "forest" => Theme {
+            name: "forest",
+            bg: c(0x0b, 0x14, 0x11),
+            panel: c(0x12, 0x1f, 0x1a),
+            sidebar: c(0x0e, 0x1a, 0x15),
+            fg: c(0xda, 0xf0, 0xe2),
+            muted: c(0x7b, 0xa3, 0x94),
+            faint: c(0x4a, 0x6d, 0x61),
+            border: c(0x1f, 0x33, 0x2a),
+            accent: c(0x3e, 0xcf, 0x8e),
+            user_bubble: c(0x12, 0x38, 0x28),
+            bot_bubble: c(0x14, 0x26, 0x1e),
+            code_bg: c(0x0a, 0x18, 0x13),
+            dark: true,
+        },
+        "ember" => Theme {
+            name: "ember",
+            bg: c(0x12, 0x0d, 0x0a),
+            panel: c(0x1d, 0x13, 0x10),
+            sidebar: c(0x17, 0x10, 0x0d),
+            fg: c(0xf5, 0xe6, 0xda),
+            muted: c(0xb3, 0x8d, 0x7d),
+            faint: c(0x7d, 0x5c, 0x4e),
+            border: c(0x36, 0x24, 0x1c),
+            accent: c(0xff, 0x8a, 0x4c),
+            user_bubble: c(0x4d, 0x26, 0x14),
+            bot_bubble: c(0x26, 0x19, 0x15),
+            code_bg: c(0x14, 0x0e, 0x0b),
+            dark: true,
+        },
+        _ => Theme {
+            name: "dark",
+            bg: c(0x0d, 0x0f, 0x14),
+            panel: c(0x15, 0x18, 0x21),
+            sidebar: c(0x11, 0x13, 0x1a),
+            fg: c(0xe8, 0xea, 0xf0),
+            muted: c(0x8d, 0x95, 0xaa),
+            faint: c(0x5a, 0x62, 0x78),
+            border: c(0x24, 0x28, 0x36),
+            accent: c(0x8b, 0x7c, 0xff),
+            user_bubble: c(0x2a, 0x24, 0x55),
+            bot_bubble: c(0x1b, 0x1e, 0x2a),
+            code_bg: c(0x0a, 0x0c, 0x12),
+            dark: true,
+        },
     }
+}
+
+fn theme_names() -> &'static [&'static str] {
+    &["dark", "midnight", "forest", "ember", "light"]
 }
 
 fn parse_hex(s: &str) -> Option<egui::Color32> {
@@ -391,6 +589,159 @@ fn gradient_image(name: &str) -> egui::ColorImage {
         }
     }
     img
+}
+
+/// Minimal markdown renderer: ``` fenced code blocks, `inline code`,
+/// **bold**, headings (#..####), and bullet lists get light styling.
+fn render_markdown(ui: &mut egui::Ui, text: &str, t: Theme) {
+    let mut in_code = false;
+    let mut code_buf = String::new();
+    let mut para: Vec<String> = Vec::new();
+
+    fn flush_para(ui: &mut egui::Ui, para: &mut Vec<String>, t: Theme) {
+        if para.is_empty() {
+            return;
+        }
+        let joined = para.join("\n");
+        para.clear();
+        render_inline(ui, &joined, t);
+        ui.add_space(2.0);
+    }
+
+    fn flush_code(ui: &mut egui::Ui, buf: &mut String, t: Theme) {
+        if buf.is_empty() {
+            return;
+        }
+        let code = std::mem::take(buf);
+        egui::Frame::NONE
+            .fill(t.code_bg)
+            .stroke(egui::Stroke::new(1.0, t.border))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(code.trim_end()).monospace().size(12.5),
+                    )
+                    .wrap(),
+                );
+            });
+        ui.add_space(4.0);
+    }
+
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_code {
+                flush_code(ui, &mut code_buf, t);
+                in_code = false;
+            } else {
+                flush_para(ui, &mut para, t);
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_buf.push_str(line);
+            code_buf.push('\n');
+            continue;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            flush_para(ui, &mut para, t);
+            continue;
+        }
+        // headings
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        if (1..=4).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+            flush_para(ui, &mut para, t);
+            let body = trimmed[hashes..].trim();
+            ui.label(
+                egui::RichText::new(body)
+                    .strong()
+                    .size(match hashes {
+                        1 => 18.0,
+                        2 => 16.0,
+                        _ => 14.5,
+                    })
+                    .color(t.fg),
+            );
+            continue;
+        }
+        para.push(trimmed.to_string());
+    }
+    if in_code {
+        flush_code(ui, &mut code_buf, t);
+    }
+    flush_para(ui, &mut para, t);
+}
+
+/// Inline formatting inside a paragraph: `code` spans and **bold**.
+fn render_inline(ui: &mut egui::Ui, text: &str, t: Theme) {
+    // Split on `code` spans first; bold handled per segment.
+    let mut rest = text;
+    let mut buf = String::new();
+    let mut job: Vec<(String, bool, bool)> = Vec::new(); // (text, code, bold)
+
+    while let Some(start) = rest.find('`') {
+        if start > 0 {
+            buf.push_str(&rest[..start]);
+        }
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('`') {
+            if !buf.is_empty() {
+                job.push((std::mem::take(&mut buf), false, false));
+            }
+            job.push((after[..end].to_string(), true, false));
+            rest = &after[end + 1..];
+        } else {
+            buf.push('`');
+            rest = after;
+        }
+    }
+    buf.push_str(rest);
+    if !buf.is_empty() {
+        job.push((buf, false, false));
+    }
+
+    // Now split non-code segments on **bold**
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (seg, is_code, _) in job {
+            if is_code {
+                ui.label(
+                    egui::RichText::new(seg)
+                        .monospace()
+                        .size(12.5)
+                        .background_color(t.code_bg)
+                        .color(t.fg),
+                );
+                continue;
+            }
+            let mut s = seg.as_str();
+            while !s.is_empty() {
+                if let Some(bs) = s.find("**") {
+                    if bs > 0 {
+                        ui.label(egui::RichText::new(&s[..bs]).color(t.fg));
+                    }
+                    let after = &s[bs + 2..];
+                    if let Some(be) = after.find("**") {
+                        ui.label(
+                            egui::RichText::new(&after[..be])
+                                .strong()
+                                .color(t.fg),
+                        );
+                        s = &after[be + 2..];
+                    } else {
+                        ui.label(egui::RichText::new("**").color(t.fg));
+                        s = after;
+                    }
+                } else {
+                    ui.label(egui::RichText::new(s).color(t.fg));
+                    break;
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +802,10 @@ impl App {
         }
 
         let models = engine::scan_models(&paths);
+        let mut sessions = ChatSession::load_all(&paths.chats);
+        if sessions.is_empty() {
+            sessions.push(ChatSession::new());
+        }
 
         let mut app = Self {
             theme_sel: cfg.theme.clone(),
@@ -477,13 +832,17 @@ impl App {
             tab: Tab::Chat,
             models,
             model_filter: String::new(),
-            chat: Vec::new(),
+            sessions,
+            active_chat: 0,
             chat_input: String::new(),
             chat_busy: false,
+            pending_files: Vec::new(),
             last_tok_s: None,
+            chat_rename: None,
             agent_task: String::new(),
             agent_log: "agent idle".into(),
             agent_busy: false,
+            agent_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_approvals: Vec::new(),
             mcp_servers: Vec::new(),
             model_path_input: String::new(),
@@ -500,34 +859,43 @@ impl App {
         app
     }
 
+    fn theme(&self) -> Theme {
+        theme(&self.cfg.theme)
+    }
+
     fn apply_theme(&mut self, cc: &eframe::CreationContext<'_>) {
-        let (bg, panel, fg, muted) = theme_colors(&self.cfg.theme);
+        let t = self.theme();
+        let accent = self.accent_color().unwrap_or(t.accent);
         let mut style = (*cc.egui_ctx.style()).clone();
-        let mut v = style.visuals.clone();
-        v.window_fill = bg;
-        v.panel_fill = panel;
-        v.extreme_bg_color = bg;
-        v.faint_bg_color = panel;
-        v.override_text_color = Some(fg);
-        v.hyperlink_color = self.accent_color().unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
-        v.widgets.noninteractive.bg_fill = panel;
-        v.widgets.noninteractive.fg_stroke.color = fg;
-        v.widgets.inactive.bg_fill = panel;
-        v.widgets.inactive.fg_stroke.color = fg;
-        v.widgets.hovered.bg_fill = self
-            .accent_color()
-            .unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff))
-            .gamma_multiply(0.25);
-        v.widgets.hovered.fg_stroke.color = fg;
-        v.widgets.active.bg_fill = self
-            .accent_color()
-            .unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
-        v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-        v.selection.bg_fill = self
-            .accent_color()
-            .unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
-        v.window_stroke = egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.4));
-        style.visuals = v;
+        style.visuals.dark_mode = t.dark;
+        let v = &mut style.visuals;
+        v.window_fill = t.bg;
+        v.panel_fill = t.panel;
+        v.extreme_bg_color = t.bg;
+        v.faint_bg_color = t.sidebar;
+        v.override_text_color = Some(t.fg);
+        v.hyperlink_color = accent;
+        v.window_stroke = egui::Stroke::new(1.0, t.border);
+        // widgets
+        v.widgets.noninteractive.bg_fill = t.panel;
+        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.border);
+        v.widgets.inactive.bg_fill = t.panel;
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.border);
+        v.widgets.hovered.bg_fill = accent.gamma_multiply(0.28);
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent.gamma_multiply(0.6));
+        v.widgets.active.bg_fill = accent;
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0, if t.dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+        v.widgets.open.bg_fill = t.sidebar;
+        v.selection.bg_fill = accent.gamma_multiply(0.45);
+        v.selection.stroke = egui::Stroke::new(1.0, accent);
+        // misc surfaces
+        v.code_bg_color = t.code_bg;
+        v.window_corner_radius = egui::CornerRadius::same(8);
+        v.menu_corner_radius = egui::CornerRadius::same(6);
         cc.egui_ctx.set_style(style);
         cc.egui_ctx.set_pixels_per_point(1.15);
     }
@@ -535,13 +903,7 @@ impl App {
     fn accent_color(&self) -> Option<egui::Color32> {
         let a = self.cfg.accent.trim();
         if a.is_empty() {
-            let def = match self.cfg.theme.as_str() {
-                "light" => "#5b5bd6",
-                "midnight" => "#4da3ff",
-                "forest" => "#3ecf8e",
-                _ => "#7c5cff",
-            };
-            return parse_hex(def);
+            return None;
         }
         parse_hex(a)
     }
@@ -610,16 +972,29 @@ impl App {
         while let Ok(msg) = self.ui_rx.try_recv() {
             match msg {
                 Msg::Status(s) => self.status_msg = s,
-                Msg::ChatDone(res) => {
+                Msg::ChatDone { sid, res } => {
                     self.chat_busy = false;
-                    match res {
-                        Ok((text, tps)) => {
-                            self.last_tok_s = tps;
-                            self.chat.push(("assistant".into(), text));
+                    if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        sess.busy = false;
+                        match res {
+                            Ok((text, tps)) => {
+                                self.last_tok_s = tps;
+                                sess.msgs.push(ChatEntry {
+                                    role: "assistant".into(),
+                                    content: text,
+                                    tok_s: tps,
+                                });
+                            }
+                            Err(e) => {
+                                let stopped = e.contains("stopped") || e.contains("cancelled") || e.contains("killed");
+                                sess.msgs.push(ChatEntry {
+                                    role: "error".into(),
+                                    content: if stopped { "(stopped)".into() } else { e },
+                                    tok_s: None,
+                                });
+                            }
                         }
-                        Err(e) => {
-                            self.chat.push(("error".into(), e));
-                        }
+                        sess.save(&self.paths.chats);
                     }
                 }
                 Msg::AgentLog(s) => {
@@ -679,9 +1054,74 @@ impl App {
         ctx.request_repaint();
     }
 
+    // ---- chat session helpers ----
+
+    fn active_session(&self) -> Option<&ChatSession> {
+        self.sessions.get(self.active_chat)
+    }
+
+    fn active_session_mut(&mut self) -> Option<&mut ChatSession> {
+        self.sessions.get_mut(self.active_chat)
+    }
+
+    fn new_chat(&mut self) {
+        let s = ChatSession::new();
+        s.save(&self.paths.chats);
+        self.sessions.insert(0, s);
+        self.active_chat = 0;
+        self.chat_input.clear();
+        self.pending_files.clear();
+    }
+
+    fn delete_chat(&mut self, idx: usize) {
+        if idx >= self.sessions.len() {
+            return;
+        }
+        let s = self.sessions.remove(idx);
+        s.delete(&self.paths.chats);
+        if self.sessions.is_empty() {
+            self.new_chat();
+        } else {
+            self.active_chat = self.active_chat.min(self.sessions.len() - 1);
+        }
+    }
+
+    fn clear_chat(&mut self) {
+        let dir = self.paths.chats.clone();
+        if let Some(s) = self.active_session_mut() {
+            s.msgs.clear();
+            s.title = "New chat".into();
+            s.save(&dir);
+        }
+    }
+
+    fn add_attachment_paths(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            match std::fs::metadata(&p) {
+                Ok(m) if m.len() > 512 * 1024 => {
+                    self.status_msg = format!("{name}: too large (>512KB), skipped");
+                    self.pending_files.push((name, String::new()));
+                }
+                _ => match std::fs::read_to_string(&p) {
+                    Ok(content) => {
+                        let content: String = content.chars().take(60_000).collect();
+                        self.pending_files.push((name, content));
+                    }
+                    Err(_) => {
+                        self.status_msg = format!("{name}: not a text file, skipped");
+                    }
+                },
+            }
+        }
+    }
+
     fn send_chat(&mut self) {
-        let text = self.chat_input.trim().to_string();
-        if text.is_empty() {
+        let mut text = self.chat_input.trim().to_string();
+        if self.pending_files.is_empty() && text.is_empty() {
             return;
         }
         if self.cfg.model.is_empty() {
@@ -691,24 +1131,66 @@ impl App {
         if self.chat_busy {
             return;
         }
+        // fold attachments into the outgoing text
+        if !self.pending_files.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            if !text.is_empty() {
+                parts.push(text.clone());
+            }
+            for (name, content) in self.pending_files.drain(..) {
+                if content.is_empty() {
+                    continue;
+                }
+                parts.push(format!("[Attached file: {name}]\n```\n{content}\n```"));
+            }
+            text = parts.join("\n\n");
+        }
+        if text.is_empty() {
+            return;
+        }
         self.chat_input.clear();
-        self.chat.push(("user".into(), text.clone()));
-        self.chat_busy = true;
 
-        // build history from last 19 msgs + new user msg
-        let mut hist: Vec<ChatMsg> = self
-            .chat
+        let sid = match self.active_session_mut() {
+            Some(s) => {
+                if s.msgs.is_empty() {
+                    s.title = text.chars().take(48).collect();
+                }
+                s.msgs.push(ChatEntry {
+                    role: "user".into(),
+                    content: text.clone(),
+                    tok_s: None,
+                });
+                s.busy = true;
+                s.id.clone()
+            }
+            None => return,
+        };
+        self.chat_busy = true;
+        if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+            s.save(&self.paths.chats);
+        }
+
+        // build history from last 19 msgs of this session
+        let hist_src: Vec<ChatMsg> = self
+            .sessions
             .iter()
-            .rev()
-            .skip(1) // skip the user msg we just pushed (added below)
-            .take(19)
-            .rev()
-            .filter(|(r, _)| r == "user" || r == "assistant")
-            .map(|(r, c)| ChatMsg {
-                role: r.clone(),
-                content: c.clone(),
+            .find(|s| s.id == sid)
+            .map(|s| {
+                s.msgs
+                    .iter()
+                    .rev()
+                    .skip(1) // skip the user msg we just pushed
+                    .take(19)
+                    .rev()
+                    .filter(|m| m.role == "user" || m.role == "assistant")
+                    .map(|m| ChatMsg {
+                        role: m.role.clone(),
+                        content: m.content.clone(),
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
+        let mut hist = hist_src;
         hist.push(ChatMsg {
             role: "user".into(),
             content: text,
@@ -717,6 +1199,7 @@ impl App {
         let max_tokens = self.cfg.max_tokens;
         let ui = self.ui_tx.clone();
         let _ = self.worker.tx.send(Job::Chat {
+            sid,
             model,
             history: hist,
             max_tokens,
@@ -724,6 +1207,19 @@ impl App {
         });
     }
 
+    fn stop_chat(&mut self) {
+        gen::stop_generation();
+    }
+
+    fn stop_agent(&mut self) {
+        self.agent_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        gen::stop_generation();
+    }
+
+    fn chat_busy_any(&self) -> bool {
+        self.chat_busy || self.sessions.iter().any(|s| s.busy)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -735,6 +1231,19 @@ impl eframe::App for App {
         self.drain_msgs(ctx);
         self.ensure_bg(ctx);
         self.paint_bg(ctx);
+
+        // drag & drop files onto the window -> chat attachments
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_attachment_paths(dropped);
+            ctx.request_repaint();
+        }
 
         self.top_bar(ctx);
         self.sidebar(ctx);
@@ -758,7 +1267,7 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("🔥 FireWeb").size(18.0).strong());
+                ui.label(egui::RichText::new("FireWeb").size(18.0).strong());
                 ui.label(
                     egui::RichText::new("CUDA inference engine")
                         .color(self.muted_color())
@@ -780,40 +1289,128 @@ impl App {
     }
 
     fn muted_color(&self) -> egui::Color32 {
-        let (_, _, _, m) = theme_colors(&self.cfg.theme);
-        m
+        self.theme().muted
     }
 
     fn fg_color(&self) -> egui::Color32 {
-        let (_, _, f, _) = theme_colors(&self.cfg.theme);
-        f
+        self.theme().fg
+    }
+
+    fn faint_color(&self) -> egui::Color32 {
+        self.theme().faint
+    }
+
+    fn border_color(&self) -> egui::Color32 {
+        self.theme().border
+    }
+
+    fn code_bg(&self) -> egui::Color32 {
+        self.theme().code_bg
     }
 
     fn sidebar(&mut self, ctx: &egui::Context) {
+        let t = self.theme();
         egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(240.0)
+            .default_width(250.0)
+            .frame(egui::Frame::NONE.fill(t.sidebar))
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Model").small().color(self.muted_color()));
+                ui.add_space(8.0);
+                // ---- Chats ----
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Chats")
+                            .small()
+                            .strong()
+                            .color(self.muted_color()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("+ New").clicked() {
+                            self.new_chat();
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("chat_list")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for i in 0..self.sessions.len() {
+                            let (title, busy) = {
+                                let s = &self.sessions[i];
+                                (s.title.clone(), s.busy)
+                            };
+                            let selected = i == self.active_chat;
+                            let label = if busy {
+                                format!("* {title}")
+                            } else {
+                                title.clone()
+                            };
+                            let resp = ui.selectable_label(
+                                selected,
+                                egui::RichText::new(label).small(),
+                            );
+                            if resp.clicked() {
+                                self.active_chat = i;
+                                self.pending_files.clear();
+                            }
+                            // hover actions: rename / delete via right-click menu
+                            resp.context_menu(|ui| {
+                                if ui.button("Rename").clicked() {
+                                    self.chat_rename = Some(i);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    self.delete_chat(i);
+                                    ui.close_menu();
+                                }
+                            });
+                            if let Some(ri) = self.chat_rename {
+                                if ri == i {
+                                    let mut nt = self.sessions[i].title.clone();
+                                    let r = ui.text_edit_singleline(&mut nt);
+                                    if r.lost_focus() {
+                                        self.sessions[i].title = nt.trim().to_string();
+                                        if self.sessions[i].title.is_empty() {
+                                            self.sessions[i].title = "New chat".into();
+                                        }
+                                        self.sessions[i].save(&self.paths.chats);
+                                        self.chat_rename = None;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                // ---- Model ----
+                ui.label(
+                    egui::RichText::new("Model")
+                        .small()
+                        .strong()
+                        .color(self.muted_color()),
+                );
                 let filter = self.model_filter.clone();
                 let mut changed = false;
                 let mut picked: Option<String> = None;
-                for m in &self.models {
-                    let name = if m.repo { format!("{} (repo)", m.path.file_stem().unwrap().to_string_lossy()) } else { m.path.file_stem().unwrap().to_string_lossy().into_owned() };
-                    if !filter.is_empty() && !name.to_lowercase().contains(&filter.to_lowercase()) {
-                        continue;
-                    }
-                    let selected = self.cfg.model == m.path.to_string_lossy();
-                    let text = format!("{}  {:.1}G", name, m.size_gb);
-                    if ui
-                        .selectable_label(selected, egui::RichText::new(text).monospace().small())
-                        .clicked()
-                    {
-                        picked = Some(m.path.to_string_lossy().into_owned());
-                        changed = true;
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("model_list")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for m in &self.models {
+                            let name = if m.repo { format!("{} (repo)", m.path.file_stem().unwrap().to_string_lossy()) } else { m.path.file_stem().unwrap().to_string_lossy().into_owned() };
+                            if !filter.is_empty() && !name.to_lowercase().contains(&filter.to_lowercase()) {
+                                continue;
+                            }
+                            let selected = self.cfg.model == m.path.to_string_lossy();
+                            let text = format!("{}  {:.1}G", name, m.size_gb);
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(text).monospace().small())
+                                .clicked()
+                            {
+                                picked = Some(m.path.to_string_lossy().into_owned());
+                                changed = true;
+                            }
+                        }
+                    });
                 if self.models.is_empty() {
                     ui.label(egui::RichText::new("no models — add in Models tab").small().color(self.muted_color()));
                 }
@@ -822,14 +1419,18 @@ impl App {
                 ui.add_space(4.0);
 
                 let tabs = [
-                    (Tab::Chat, "💬 Chat"),
-                    (Tab::Agent, "🤖 Agent"),
-                    (Tab::Mcp, "🔌 MCP"),
-                    (Tab::Models, "📦 Models"),
-                    (Tab::Settings, "⚙ Settings"),
+                    (Tab::Chat, "Chat"),
+                    (Tab::Agent, "Agent"),
+                    (Tab::Mcp, "MCP"),
+                    (Tab::Models, "Models"),
+                    (Tab::Settings, "Settings"),
                 ];
                 for (t, label) in tabs {
-                    if ui.selectable_label(self.tab == t, label).clicked() {
+                    let resp = ui.selectable_label(
+                        self.tab == t,
+                        egui::RichText::new(label).size(14.0),
+                    );
+                    if resp.clicked() {
                         self.tab = t;
                     }
                 }
@@ -844,76 +1445,208 @@ impl App {
 
     // ---- Chat tab ----
     fn ui_chat(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
+        let t = self.theme();
+        let msgs: Vec<ChatEntry> = self
+            .active_session()
+            .map(|s| s.msgs.clone())
+            .unwrap_or_default();
+        let busy = self.chat_busy_any();
+
+        // empty state
+        if msgs.is_empty() && !busy {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.25);
+                ui.label(
+                    egui::RichText::new("FireWeb")
+                        .size(34.0)
+                        .strong()
+                        .color(t.accent),
+                );
                 ui.add_space(6.0);
-                for (role, content) in &self.chat {
-                    match role.as_str() {
-                        "user" => {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                let accent = self.accent_color().unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
-                                egui::Frame::NONE
-                                    .fill(accent.gamma_multiply(0.22))
-                                    .corner_radius(egui::CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(ui.available_width() * 0.75);
-                                        ui.add(egui::Label::new(egui::RichText::new(content.as_str())).wrap());
-                                    });
-                            });
-                        }
-                        "assistant" => {
-                            egui::Frame::NONE
-                                .fill(self.panel_color().gamma_multiply(0.6))
-                                .corner_radius(egui::CornerRadius::same(10))
-                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(ui.available_width() * 0.85);
-                                    ui.add(egui::Label::new(egui::RichText::new(content.as_str())).wrap());
-                                });
-                            ui.add_space(2.0);
-                        }
-                        "error" => {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(0xff, 0x8a, 0x8a),
-                                egui::RichText::new(format!("error: {content}")).monospace().small(),
-                            );
-                        }
-                        _ => {}
-                    }
+                ui.label(
+                    egui::RichText::new("Local AI. Raw speed. Zero cloud.")
+                        .color(self.muted_color()),
+                );
+                ui.add_space(14.0);
+                let hints = [
+                    "Pick a model in the sidebar",
+                    "Type a message and press Enter",
+                    "Attach files via the paperclip button or drag & drop",
+                    "Right-click a chat to rename / delete",
+                ];
+                for h in hints {
+                    ui.label(
+                        egui::RichText::new(format!("· {h}"))
+                            .color(self.faint_color())
+                            .small(),
+                    );
                 }
-                if self.chat_busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(egui::RichText::new("generating…").color(self.muted_color()).italics());
-                    });
-                }
-                ui.add_space(6.0);
             });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("chat_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add_space(8.0);
+                    for (idx, m) in msgs.iter().enumerate() {
+                        match m.role.as_str() {
+                            "user" => {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(t.user_bubble)
+                                            .stroke(egui::Stroke::new(1.0, t.border))
+                                            .corner_radius(egui::CornerRadius::same(12))
+                                            .inner_margin(egui::Margin::symmetric(12, 9))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(ui.available_width() * 0.78);
+                                                render_markdown(ui, &m.content, self.theme());
+                                            });
+                                    },
+                                );
+                                ui.add_space(6.0);
+                            }
+                            "assistant" => {
+                                ui.horizontal(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(t.bot_bubble)
+                                        .stroke(egui::Stroke::new(1.0, t.border))
+                                        .corner_radius(egui::CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::symmetric(12, 9))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(ui.available_width() * 0.88);
+                                            render_markdown(ui, &m.content, self.theme());
+                                        });
+                                    // copy button
+                                    let copy_text = m.content.clone();
+                                    if ui
+                                        .small_button("copy")
+                                        .on_hover_text("copy")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(copy_text);
+                                    }
+                                });
+                                if let Some(tps) = m.tok_s {
+                                    ui.label(
+                                        egui::RichText::new(format!("{tps:.1} tok/s"))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(self.faint_color()),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                let _ = idx;
+                            }
+                            "error" => {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(0xff, 0x8a, 0x8a),
+                                        egui::RichText::new(m.content.clone())
+                                            .monospace()
+                                            .small(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("generating…")
+                                    .color(self.muted_color())
+                                    .italics(),
+                            );
+                        });
+                    }
+                    ui.add_space(8.0);
+                });
+        }
 
         ui.add_space(4.0);
+        // attachment chips
+        if !self.pending_files.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..self.pending_files.len() {
+                    let name = self.pending_files[i].0.clone();
+                    egui::Frame::NONE
+                        .fill(t.code_bg)
+                        .stroke(egui::Stroke::new(1.0, t.border))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(name.clone())
+                                        .small()
+                                        .color(self.muted_color()),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    self.pending_files.remove(i);
+                                }
+                            });
+                        });
+                }
+            });
+            ui.add_space(2.0);
+        }
+        // input row
         ui.horizontal(|ui| {
+            // attach button
+            if ui.button("Attach").on_hover_text("attach file(s)").clicked() {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Text", &["txt", "md", "rs", "py", "js", "ts", "json", "toml", "log", "csv", "c", "h", "cpp", "go", "java", "xml", "yaml", "yml", "html", "css"])
+                    .pick_files()
+                {
+                    self.add_attachment_paths(files);
+                }
+            }
             let resp = ui.add(
                 egui::TextEdit::multiline(&mut self.chat_input)
-                    .hint_text("Message…  (Enter to send, Shift+Enter newline)")
+                    .hint_text("Message…  (Enter send · Shift+Enter newline · drop files)")
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             );
-            let send = ui.add_enabled(!self.chat_busy, egui::Button::new("Send"));
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !ui.input(|i| i.modifiers.shift)
-                && resp.has_focus();
-            if (send.clicked() || enter) && !self.chat_input.trim().is_empty() {
-                self.send_chat();
+            if busy {
+                if ui
+                    .add(egui::Button::new("Stop"))
+                    .on_hover_text("stop generation")
+                    .clicked()
+                {
+                    self.stop_chat();
+                }
+            } else {
+                let send = ui.add_enabled(
+                    !self.cfg.model.is_empty(),
+                    egui::Button::new("Send"),
+                );
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !ui.input(|i| i.modifiers.shift)
+                    && resp.has_focus();
+                if (send.clicked() || enter)
+                    && (!self.chat_input.trim().is_empty() || !self.pending_files.is_empty())
+                {
+                    self.send_chat();
+                }
             }
         });
-    }
-
-    fn panel_color(&self) -> egui::Color32 {
-        let (_, p, _, _) = theme_colors(&self.cfg.theme);
-        p
+        // clear-chat row
+        ui.horizontal(|ui| {
+            ui.add_space(ui.available_width() - 90.0);
+            if ui
+                .small_button("Clear chat")
+                .on_hover_text("delete all messages in this chat")
+                .clicked()
+                && !busy
+            {
+                self.clear_chat();
+            }
+        });
     }
 
     // ---- Agent tab ----
@@ -953,13 +1686,23 @@ impl App {
                     .hint_text("Task for agent…")
                     .desired_width(f32::INFINITY),
             );
-            let run = ui.add_enabled(!self.agent_busy, egui::Button::new("Run agent"));
+            if self.agent_busy {
+                if ui
+                    .add(egui::Button::new("Stop"))
+                    .on_hover_text("stop agent")
+                    .clicked()
+                {
+                    self.stop_agent();
+                }
+            } else {
+                let run = ui.add_enabled(true, egui::Button::new("Run agent"));
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.has_focus();
+                if (run.clicked() || enter) && !self.agent_task.trim().is_empty() {
+                    self.start_agent();
+                }
+            }
             if resp.changed() {
                 self.agent_task = task.clone();
-            }
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.has_focus();
-            if (run.clicked() || enter) && !self.agent_task.trim().is_empty() && !self.agent_busy {
-                self.start_agent();
             }
         });
         ui.add_space(4.0);
@@ -992,11 +1735,14 @@ impl App {
         self.agent_task.clear();
         self.agent_busy = true;
         self.agent_log.clear();
+        self.agent_cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let model = PathBuf::from(&self.cfg.model);
         let workdir = PathBuf::from(&self.agent_dir_input);
         let mode = self.agent_mode_sel.clone();
         let max_steps = self.agent_steps.max(1);
         let mcp_tools = self.mcp_tool_entries();
+        let cancel = self.agent_cancel.clone();
         let ui = self.ui_tx.clone();
         let _ = self.worker.tx.send(Job::Agent {
             model,
@@ -1005,6 +1751,7 @@ impl App {
             mode,
             max_steps,
             mcp_tools,
+            cancel,
             ui,
         });
     }
@@ -1044,7 +1791,7 @@ impl App {
                 } else {
                     egui::Color32::from_rgb(0xff, 0xd2, 0x66)
                 };
-                ui.colored_label(dot, "●");
+                ui.colored_label(dot, "*");
                 ui.label(egui::RichText::new(name.as_str()).strong().monospace());
                 ui.label(egui::RichText::new(status.as_str()).color(self.muted_color()).small());
             });
@@ -1064,7 +1811,7 @@ impl App {
             }
             ui.separator();
         }
-        if ui.button("↻ Restart all MCP servers").clicked() {
+        if ui.button("Restart all MCP servers").clicked() {
             for srv in &mut self.mcp_servers {
                 if let Some(c) = &mut srv.client {
                     if let Ok(mut guard) = c.lock() {
@@ -1211,8 +1958,8 @@ impl App {
             egui::ComboBox::from_id_salt("theme")
                 .selected_text(&self.theme_sel)
                 .show_ui(ui, |ui| {
-                    for t in ["dark", "light", "midnight", "forest"] {
-                        if ui.selectable_label(self.theme_sel == t, t).clicked() {
+                    for t in theme_names() {
+                        if ui.selectable_label(self.theme_sel == *t, *t).clicked() {
                             self.theme_sel = t.to_string();
                             self.cfg.theme = t.to_string();
                             self.save_cfg();
@@ -1317,21 +2064,30 @@ impl App {
     }
 
     fn apply_theme_static(&self, ctx: &egui::Context) {
-        let (bg, panel, fg, muted) = theme_colors(&self.cfg.theme);
+        let t = theme(&self.cfg.theme);
+        let accent = self.accent_color().unwrap_or(t.accent);
         let mut style = (*ctx.style()).clone();
-        let mut v = style.visuals.clone();
-        v.window_fill = bg;
-        v.panel_fill = panel;
-        v.extreme_bg_color = bg;
-        v.faint_bg_color = panel;
-        v.override_text_color = Some(fg);
-        let accent = self.accent_color().unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
+        style.visuals.dark_mode = t.dark;
+        let v = &mut style.visuals;
+        v.window_fill = t.bg;
+        v.panel_fill = t.panel;
+        v.extreme_bg_color = t.bg;
+        v.faint_bg_color = t.sidebar;
+        v.override_text_color = Some(t.fg);
         v.hyperlink_color = accent;
+        v.window_stroke = egui::Stroke::new(1.0, t.border);
+        v.widgets.noninteractive.bg_fill = t.panel;
+        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.inactive.bg_fill = t.panel;
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.hovered.bg_fill = accent.gamma_multiply(0.28);
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, t.fg);
         v.widgets.active.bg_fill = accent;
-        v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-        v.selection.bg_fill = accent;
-        v.window_stroke = egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.4));
-        style.visuals = v;
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0, if t.dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
+        v.widgets.open.bg_fill = t.sidebar;
+        v.selection.bg_fill = accent.gamma_multiply(0.45);
+        v.selection.stroke = egui::Stroke::new(1.0, accent);
+        v.code_bg_color = t.code_bg;
         ctx.set_style(style);
     }
 
@@ -1369,7 +2125,7 @@ impl App {
                             .color(self.muted_color()),
                     );
                 }
-                if self.chat_busy || self.agent_busy {
+                if self.chat_busy_any() || self.agent_busy {
                     ui.separator();
                     ui.spinner();
                     ui.label(
@@ -1403,7 +2159,7 @@ impl App {
         let mut allow = false;
         let mut deny = false;
         let mut open = true;
-        egui::Window::new("⚠ Agent approval")
+        egui::Window::new("! Agent approval")
             .collapsible(false)
             .resizable(true)
             .open(&mut open)

@@ -37,7 +37,7 @@ fn read_f16(b: &[u8], off: usize) -> f32 {
     f16_to_f32(u16::from_le_bytes([b[off], b[off + 1]]))
 }
 
-fn dequant_q4_k_block(b: &[u8], out: &mut [f32]) {
+pub fn dequant_q4_k_block(b: &[u8], out: &mut [f32]) {
     debug_assert_eq!(b.len(), 144);
     debug_assert_eq!(out.len(), 256);
     let d = read_f16(b, 0);
