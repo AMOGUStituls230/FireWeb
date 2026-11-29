@@ -170,3 +170,15 @@ kern-rust-cuda.exe run model.fwb --ids 151643,77091 --tokens 64 --seq 4096
 kern-rust-cuda.exe run model.fwb --ids ... --rep-penalty 1.1 --no-repeat-ngram 4
 # env: FIREWEB_KV_F16=1 (f16 KV), FIREWEB_DP4A=1, FIREWEB_NO_GRAPH=1, FIREWEB_PROFILE=1
 ```
+
+## Long-context stress (max_tokens=8192, ctx=4096) — logs8192/
+
+| Engine | Qwen3-4B tok/s | Ling-3.0-tiny tok/s |
+|---|---|---|
+| FireWeb | 49.28 | **214.07** |
+| Ollama | 49.08 | 115.25 |
+| llama.cpp | 59.5 | 118.4 |
+
+At a full 4k KV window dense Qwen is attention-bound: FireWeb ≈ Ollama,
+llama.cpp ahead. MoE Ling stays ~+80-86% ahead of both. Short-ctx chat
+numbers above remain the typical-case comparison.
