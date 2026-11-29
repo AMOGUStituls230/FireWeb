@@ -536,16 +536,16 @@ approve_result = {"ok": False}
 def build_ui():
     global chat_area, agent_log, model_select, approve_dialog
     scan_models()
-    mcp_start_all()
+    threading.Thread(target=mcp_start_all, daemon=True).start()
     apply_theme()
 
     ui.page_title("FireWeb Chat")
     with ui.header().classes("items-center gap-3 px-4"):
-        ui.label("🔥 FireWeb").classes("text-xl font-bold")
+        ui.label("FireWeb").classes("text-xl font-bold")
         ui.label("CUDA inference engine").classes("text-muted text-sm")
         ui.space()
-        ui.button("＋ Model", on_click=lambda: model_dialog.open()).props("dense outline")
-        ui.button("⚙ Settings", on_click=lambda: settings_dialog.open()).props("dense outline")
+        ui.button("+ Model", on_click=lambda: model_dialog.open()).props("dense outline")
+        ui.button("Settings", on_click=lambda: settings_dialog.open()).props("dense outline")
 
     with ui.tabs().classes("w-full") as tabs:
         tab_chat = ui.tab("Chat")
@@ -644,17 +644,21 @@ def build_ui():
             mcp_list = ui.column().classes("w-full px-4 gap-1")
 
             def render_mcp():
-                mcp_list.clear()
-                with mcp_list:
-                    for srv, tools in STATE["mcp_tools"].items():
-                        with ui.row().classes("items-center gap-2"):
-                            ui.label(f"🟢 {srv}").classes("font-bold")
-                            ui.label(f"{len(tools)} tools").classes("text-muted text-sm")
-                    if not STATE["mcp_tools"]:
-                        ui.label("no MCP servers configured").classes("text-muted")
-                        ui.label('{"servers":[{"name":"x","command":"npx","args":["-y","pkg"]}]} '
-                                 "→ ~/.FireWeb/mcp.json, restart app").classes("text-muted text-xs")
+                try:
+                    mcp_list.clear()
+                    with mcp_list:
+                        for srv, tools in STATE["mcp_tools"].items():
+                            with ui.row().classes("items-center gap-2"):
+                                ui.label(f"[ok] {srv}").classes("font-bold")
+                                ui.label(f"{len(tools)} tools").classes("text-muted text-sm")
+                        if not STATE["mcp_tools"]:
+                            ui.label("no MCP servers configured").classes("text-muted")
+                            ui.label('{"servers":[{"name":"x","command":"npx","args":["-y","pkg"]}]} '
+                                     "-> ~/.FireWeb/mcp.json, restart app").classes("text-muted text-xs")
+                except Exception as e:
+                    ui.notify(f"MCP render error: {e}", type="negative")
             render_mcp()
+            ui.button("Refresh", on_click=render_mcp).props("dense outline").classes("mx-4")
 
         # ---- Models ----
         with ui.tab_panel(tab_models):
