@@ -20,24 +20,23 @@ use fireweb_master::fwb::FwbFile;
 // ---------------------------------------------------------------------------
 
 fn build_b2u() -> Vec<char> {
-    let mut bs: Vec<u8> = Vec::with_capacity(256);
-    let mut cs: Vec<u32> = Vec::with_capacity(256);
+    // table indexed by BYTE VALUE -> unicode char (python _gpt2_bytes_to_unicode)
+    let mut table = vec!['\u{fffd}'; 256];
     for b in 0u8..=255 {
         let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
         if printable {
-            bs.push(b);
-            cs.push(b as u32);
+            table[b as usize] = b as char;
         }
     }
     let mut n = 0u32;
     for b in 0u8..=255u8 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
+        let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        if !printable {
+            table[b as usize] = char::from_u32(256 + n).unwrap();
             n += 1;
         }
     }
-    bs.iter().zip(cs.iter()).map(|(_b, &c)| char::from_u32(c).unwrap()).collect()
+    table
 }
 
 // We can't use once_cell; build once per process via std::sync::Once.
@@ -213,6 +212,13 @@ impl FwbTokenizer {
 
     pub fn vocab_size(&self) -> usize {
         self.id_to_token.len()
+    }
+
+    pub fn debug_bpe(&self, s: &str) -> Vec<String> { self.bpe(s) }
+    pub fn debug_rank(&self, a: &str, b: &str) -> Option<u32> { self.bpe_ranks.get(&(a.to_string(), b.to_string())).copied() }
+
+    pub fn debug_stats(&self) -> (usize, usize, bool) {
+        (self.bpe_ranks.len(), self.special_tokens.len(), self.use_bpe)
     }
 
     // -- BPE core (port of FireWebTokenizer._bpe) --------------------------------
