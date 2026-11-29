@@ -1,0 +1,32 @@
+# Quality/regression baseline prompts — 15 diverse real-chat prompts.
+# One prompt per line; lines starting with '#' are comments (not sent to models).
+# Tags: factual, reasoning, creative, code, multilingual, instruction.
+
+# --- factual ---
+What is the capital of France? Answer in one word.
+Explain what a black hole is in three sentences.
+How many bones are in the adult human body? Give just the number and a one-line explanation.
+What year did the first Moon landing happen, and who were the astronauts? Be brief.
+
+# --- reasoning ---
+If a train travels 60 km in 45 minutes, what is its average speed in km/h? Show your work briefly.
+A farmer has 17 sheep. All but 9 die. How many are left? Explain in one sentence.
+I have 3 apples and you take 2 away. How many apples do I have? Explain briefly.
+
+# --- creative ---
+Write a short poem about the sea, four lines or fewer.
+Write a one-sentence horror story that ends with a twist.
+Suggest three names for a coffee shop that also sells books.
+
+# --- code ---
+Write a Python function that checks if a string is a palindrome. Keep it short.
+Write a Python one-liner that reverses a string without using slicing.
+Explain in two sentences what the time complexity of binary search is and why.
+
+# --- multilingual ---
+Translate "The weather is nice today" into Spanish and German.
+What is the word for "thank you" in Japanese? Give the romaji too.
+
+# --- instruction / edge ---
+Summarize this sentence in five words or fewer: "The quick brown fox jumps over the lazy dog near the riverbank."
+List exactly three colors, nothing else.

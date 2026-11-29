@@ -1,0 +1,9 @@
+[package]
+name = "fireweb-hybrid"
+version = "0.1.0"
+edition = "2024"
+description = "FireWeb Hybrid VRAM+RAM Split-Execution Engine & Async PCIe DMA Scheduler"
+
+[profile.release]
+opt-level = 3
+lto = true

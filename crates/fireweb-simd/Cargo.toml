@@ -1,0 +1,15 @@
+[package]
+name = "fireweb_simd"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-fast AVX2+FMA+F16C quantized matvec/matmul kernels for FireWeb (.fwb, Q4_K, Q6_K, Q8_0)"
+
+[lib]
+name = "fireweb_simd"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

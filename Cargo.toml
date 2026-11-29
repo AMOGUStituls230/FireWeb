@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fireweb-master",
+    "crates/fireweb-repack",
+    "crates/fireweb-hybrid",
+    "crates/fireweb-mmap",
+    "crates/fireweb-simd",
+    "crates/fireweb-cuda",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

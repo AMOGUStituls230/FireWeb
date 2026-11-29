@@ -1,0 +1,44 @@
+[
+  {
+    "name": "llamacpp_qwen3-4b_ctx4096",
+    "rc": 0,
+    "wall_s": 58.7,
+    "vram_peak": 3833,
+    "log": "C:\\Users\\SRV_N297\\Desktop\\FireWeb\\bench\\vram_compare\\logs8192\\llamacpp_qwen3-4b_ctx4096.log"
+  },
+  {
+    "name": "llamacpp_ling3-tiny_ctx4096",
+    "rc": 0,
+    "wall_s": 43.18,
+    "vram_peak": 5341,
+    "log": "C:\\Users\\SRV_N297\\Desktop\\FireWeb\\bench\\vram_compare\\logs8192\\llamacpp_ling3-tiny_ctx4096.log"
+  },
+  {
+    "name": "ollama_qwen3-4b_ctx4096",
+    "tok_s": 49.08,
+    "eval_count": 5858,
+    "vram_peak": 3519,
+    "log": "C:\\Users\\SRV_N297\\Desktop\\FireWeb\\bench\\vram_compare\\logs8192\\ollama_qwen3-4b_ctx4096.log"
+  },
+  {
+    "name": "ollama_ling3-tiny_ctx4096",
+    "tok_s": 115.25,
+    "eval_count": 4054,
+    "vram_peak": 5415,
+    "log": "C:\\Users\\SRV_N297\\Desktop\\FireWeb\\bench\\vram_compare\\logs8192\\ollama_ling3-tiny_ctx4096.log"
+  },
+  {
+    "name": "fireweb_qwen3-4b_ctx4096",
+    "rc": 0,
+    "wall_s": 410.84,
+    "vram_peak": 5928,
+    "log": "C:\\Users\\SRV_N297\\Desktop\\FireWeb\\bench\\vram_compare\\logs8192\\fireweb_qwen3-4b_ctx4096.log"
+  },
+  {
+    "name": "fireweb_ling3-tiny_ctx4096",
+    "rc": 0,
+    "wall_s": 41.22,
+    "vram_peak": 4972,
+    "log": "C:\\Users\\SRV_N297\\Desktop\\FireWeb\\bench\\vram_compare\\logs8192\\fireweb_ling3-tiny_ctx4096.log"
+  }
+]

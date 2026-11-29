@@ -1,0 +1,18 @@
+[package]
+name = "fireweb_master"
+version = "0.1.0"
+edition = "2024"
+description = "Blazing-fast streaming GGUF v3 -> FireWeb (.fwb) converter with MoE & zero-copy mmap layout support"
+
+[[bin]]
+name = "fireweb-master"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[dependencies]
+crc32fast = "1.5.6"

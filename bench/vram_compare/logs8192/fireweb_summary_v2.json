@@ -1,0 +1,14 @@
+[
+  {
+    "name": "qwen3-4b",
+    "wall_s": 85.3,
+    "rc": 0,
+    "log": "bench\\vram_compare\\logs8192\\fireweb_qwen3-4b_ctx4096_v2.log"
+  },
+  {
+    "name": "ling3-tiny",
+    "wall_s": 22.8,
+    "rc": 0,
+    "log": "bench\\vram_compare\\logs8192\\fireweb_ling3-tiny_ctx4096_v2.log"
+  }
+]

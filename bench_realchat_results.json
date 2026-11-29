@@ -1,0 +1,23 @@
+{
+  "model": "compact",
+  "vram_mib_end": 964,
+  "results": [
+    {
+      "prompt": "explain",
+      "text": "Explain what a black hole is in three sentences.",
+      "rust": {
+        "wall": 7.426531600009184,
+        "tok_s": 26.55,
+        "tokens": 76,
+        "quality": {
+          "chars": 380,
+          "words": 69,
+          "uniq_ratio": 0.855,
+          "max_repeat_run": 1,
+          "degenerate": false
+        },
+        "sample": "A black hole is a region in space where gravity is so strong that nothing, not  even light, can escape from it. It forms when a massive star collapses under  it"
+      }
+    }
+  ]
+}

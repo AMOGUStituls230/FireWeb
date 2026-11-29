@@ -1,0 +1,13 @@
+[package]
+name = "fireweb_repack"
+version = "0.1.0"
+edition = "2024"
+description = "FireWebMaster: Bit-exact GPU-coalesced & SIMD-aligned GGUF-to-FWB weight repacker with MoE expert index table"
+
+[lib]
+name = "fireweb_repack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fireweb-repack"
+path = "src/main.rs"

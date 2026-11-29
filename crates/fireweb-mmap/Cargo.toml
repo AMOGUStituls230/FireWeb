@@ -1,0 +1,13 @@
+[package]
+name = "fireweb_fwb"
+version = "0.1.0"
+edition = "2021"
+description = "FireWeb .fwb zero-copy mmap format, FireWebMaster GGUF converter, async CPU-GPU streaming, and paged compressed KV-cache engine"
+
+[lib]
+name = "fireweb_fwb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fireweb_bench"
+path = "src/bin/fireweb_bench.rs"

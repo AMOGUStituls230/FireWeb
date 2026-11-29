@@ -1,0 +1,13 @@
+[package]
+name = "kern-rust-cuda"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Rust + CUDA Driver API (nvcuda.dll) + sm_86 PTX inference runtime for FireWeb"
+
+[dependencies]
+fireweb_master = { path = "../fireweb-master" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
