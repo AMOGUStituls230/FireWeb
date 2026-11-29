@@ -2,13 +2,6 @@
 //! Rust port of gui/fireweb_gui.py (NiceGUI): chat, agent+MCP, model manager,
 //! settings/themes/backgrounds.
 
-mod config;
-mod engine;
-mod gen;
-mod models;
-mod tokenizer;
-mod tools;
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -17,10 +10,14 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use serde_json::Value;
 
-use config::{Config, Paths};
-use engine::ModelInfo;
-use tokenizer::{ChatMsg, FwbTokenizer, SharedTokenizer};
-use tools::{is_dangerous, load_mcp_config, McpClient, McpServerCfg, McpToolEntry, SharedMcp};
+use fireweb_app::config::{Config, Paths};
+use fireweb_app::engine::{self, ModelInfo};
+use fireweb_app::gen;
+use fireweb_app::models;
+use fireweb_app::tokenizer::{ChatMsg, FwbTokenizer, SharedTokenizer};
+use fireweb_app::tools::{
+    self, is_dangerous, load_mcp_config, McpClient, McpServerCfg, McpToolEntry, SharedMcp,
+};
 
 // ---------------------------------------------------------------------------
 // messages worker -> UI
@@ -160,8 +157,9 @@ fn run_agent(
         },
     ];
 
+    let mut finished = false;
     for step in 0..max_steps {
-        let res: Result<(), String> = (|| {
+        let res: Result<bool, String> = (|| {
             let tok = w.tok(model)?;
             let ids = tok.chat_template_ids(&history, true, false);
             if ids.is_empty() {
@@ -181,7 +179,7 @@ fn run_agent(
                 .take(4)
                 .rev()
                 .enumerate()
-                .map(|(i, m)| format!("[{}] {}: {}", step * 0 + i, m.role, &m.content[..m.content.len().min(300)]))
+                .map(|(i, m)| format!("[{}] {}: {}", i, m.role, &m.content[..m.content.len().min(300)]))
                 .collect();
             log(ui, format!("--- step {} ---\n{}", step + 1, tail.join("\n")));
 
@@ -190,7 +188,7 @@ fn run_agent(
                     role: "user".into(),
                     content: "No tool call found. Reply with a tool call or {\"tool\":\"done\"}.".into(),
                 });
-                return Ok(());
+                return Ok(false);
             };
             let tname = call.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
             let targs = call.get("args").cloned().unwrap_or(Value::Null);
@@ -200,7 +198,7 @@ fn run_agent(
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
                 log(ui, format!("\nDONE: {summary}"));
-                return Err("__done__".into()); // sentinel to break outer loop
+                return Ok(true);
             }
             let needs_approval = mode == "strict" && is_dangerous(&tname);
             if needs_approval {
@@ -217,7 +215,7 @@ fn run_agent(
                         role: "user".into(),
                         content: format!("User DENIED tool {tname}. Choose another approach or finish."),
                     });
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             let result = tools::exec_tool(&tname, &targs, workdir, mcp_tools);
@@ -226,18 +224,24 @@ fn run_agent(
                 role: "user".into(),
                 content: format!("[tool {tname} result]\n{result}"),
             });
-            Ok(())
+            Ok(false)
         })();
         match res {
-            Ok(()) => continue,
-            Err(e) if e == "__done__" => break,
+            Ok(done) => {
+                if done {
+                    finished = true;
+                    break;
+                }
+            }
             Err(e) => {
                 log(ui, format!("agent error: {e}"));
                 break;
             }
         }
     }
-    log(ui, "\n(step limit reached)".to_string());
+    if !finished {
+        log(ui, "\n(step limit reached)".to_string());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,7 +526,7 @@ impl App {
         v.selection.bg_fill = self
             .accent_color()
             .unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
-        v.window_stroke = egui::Stroke::new(1.0, muted.gamma_multiply(0.4));
+        v.window_stroke = egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.4));
         style.visuals = v;
         cc.egui_ctx.set_style(style);
         cc.egui_ctx.set_pixels_per_point(1.15);
@@ -737,11 +741,11 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             match self.tab {
-                Tab::Chat => self.ui_chat(ctx, ui),
-                Tab::Agent => self.ui_agent(ctx, ui),
-                Tab::Mcp => self.ui_mcp(ctx, ui),
-                Tab::Models => self.ui_models(ctx, ui),
-                Tab::Settings => self.ui_settings(ctx, ui),
+                Tab::Chat => self.ui_chat(ui),
+                Tab::Agent => self.ui_agent(ui),
+                Tab::Mcp => self.ui_mcp(ui),
+                Tab::Models => self.ui_models(ui),
+                Tab::Settings => self.ui_settings(ui),
             }
         });
 
@@ -768,7 +772,7 @@ impl App {
                         );
                     }
                     if !self.status_msg.is_empty() {
-                        ui.label(egui::RichText::new(&self.status_msg.clone()).small().color(self.muted_color()));
+                        ui.label(egui::RichText::new(self.status_msg.as_str()).small().color(self.muted_color()));
                     }
                 });
             });
@@ -838,5 +842,616 @@ impl App {
             });
     }
 
-    fn status_bar(&self, ctx: &eguf::Context) {}
+    // ---- Chat tab ----
+    fn ui_chat(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                for (role, content) in &self.chat {
+                    match role.as_str() {
+                        "user" => {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                let accent = self.accent_color().unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
+                                egui::Frame::NONE
+                                    .fill(accent.gamma_multiply(0.22))
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(ui.available_width() * 0.75);
+                                        ui.add(egui::Label::new(egui::RichText::new(content.as_str())).wrap());
+                                    });
+                            });
+                        }
+                        "assistant" => {
+                            egui::Frame::NONE
+                                .fill(self.panel_color().gamma_multiply(0.6))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(ui.available_width() * 0.85);
+                                    ui.add(egui::Label::new(egui::RichText::new(content.as_str())).wrap());
+                                });
+                            ui.add_space(2.0);
+                        }
+                        "error" => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(0xff, 0x8a, 0x8a),
+                                egui::RichText::new(format!("error: {content}")).monospace().small(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if self.chat_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("generating…").color(self.muted_color()).italics());
+                    });
+                }
+                ui.add_space(6.0);
+            });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut self.chat_input)
+                    .hint_text("Message…  (Enter to send, Shift+Enter newline)")
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            let send = ui.add_enabled(!self.chat_busy, egui::Button::new("Send"));
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !ui.input(|i| i.modifiers.shift)
+                && resp.has_focus();
+            if (send.clicked() || enter) && !self.chat_input.trim().is_empty() {
+                self.send_chat();
+            }
+        });
+    }
+
+    fn panel_color(&self) -> egui::Color32 {
+        let (_, p, _, _) = theme_colors(&self.cfg.theme);
+        p
+    }
+
+    // ---- Agent tab ----
+    fn ui_agent(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Workdir:");
+            let mut dir = self.agent_dir_input.clone();
+            if ui.text_edit_singleline(&mut dir).changed() {
+                self.agent_dir_input = dir.clone();
+                self.cfg.agent_dir = dir;
+                self.save_cfg();
+            }
+            if ui.button("Browse…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    self.agent_dir_input = p.to_string_lossy().into_owned();
+                    self.cfg.agent_dir = self.agent_dir_input.clone();
+                    self.save_cfg();
+                }
+            }
+            ui.label("Mode:");
+            egui::ComboBox::from_id_salt("agent_mode")
+                .selected_text(&self.agent_mode_sel)
+                .show_ui(ui, |ui| {
+                    for m in ["strict", "full"] {
+                        if ui.selectable_label(self.agent_mode_sel == m, m).clicked() {
+                            self.agent_mode_sel = m.to_string();
+                            self.cfg.agent_mode = m.to_string();
+                            self.save_cfg();
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            let mut task = self.agent_task.clone();
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut task)
+                    .hint_text("Task for agent…")
+                    .desired_width(f32::INFINITY),
+            );
+            let run = ui.add_enabled(!self.agent_busy, egui::Button::new("Run agent"));
+            if resp.changed() {
+                self.agent_task = task.clone();
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.has_focus();
+            if (run.clicked() || enter) && !self.agent_task.trim().is_empty() && !self.agent_busy {
+                self.start_agent();
+            }
+        });
+        ui.add_space(4.0);
+        let log_text = self.agent_log.clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut log_text.clone())
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .interactive(false),
+                );
+            });
+    }
+
+    fn start_agent(&mut self) {
+        if self.cfg.model.is_empty() {
+            self.status_msg = "pick a model first".into();
+            return;
+        }
+        if self.agent_busy {
+            return;
+        }
+        let task = self.agent_task.trim().to_string();
+        if task.is_empty() {
+            return;
+        }
+        self.agent_task.clear();
+        self.agent_busy = true;
+        self.agent_log.clear();
+        let model = PathBuf::from(&self.cfg.model);
+        let workdir = PathBuf::from(&self.agent_dir_input);
+        let mode = self.agent_mode_sel.clone();
+        let max_steps = self.agent_steps.max(1);
+        let mcp_tools = self.mcp_tool_entries();
+        let ui = self.ui_tx.clone();
+        let _ = self.worker.tx.send(Job::Agent {
+            model,
+            task,
+            workdir,
+            mode,
+            max_steps,
+            mcp_tools,
+            ui,
+        });
+    }
+
+    // ---- MCP tab ----
+    fn ui_mcp(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new(format!(
+                "MCP servers (stdio, JSON-RPC). Config: {}",
+                self.paths.mcp.display()
+            ))
+            .color(self.muted_color())
+            .small(),
+        );
+        ui.add_space(4.0);
+        if self.mcp_servers.is_empty() {
+            ui.label(egui::RichText::new("no MCP servers configured / starting…").color(self.muted_color()));
+            ui.label(
+                egui::RichText::new(
+                    "{\"servers\":[{\"name\":\"x\",\"command\":\"npx\",\"args\":[\"-y\",\"pkg\"]}]} → ~/.FireWeb/mcp.json, restart app",
+                )
+                .color(self.muted_color())
+                .small(),
+            );
+        }
+        for i in 0..self.mcp_servers.len() {
+            let (name, status, tools) = {
+                let s = &self.mcp_servers[i];
+                (s.cfg.name.clone(), s.status.clone(), s.tools.clone())
+            };
+            ui.horizontal(|ui| {
+                let ok = status.starts_with("ok");
+                let dot = if ok {
+                    egui::Color32::from_rgb(0x3e, 0xcf, 0x8e)
+                } else if status.starts_with("error") {
+                    egui::Color32::from_rgb(0xff, 0x8a, 0x8a)
+                } else {
+                    egui::Color32::from_rgb(0xff, 0xd2, 0x66)
+                };
+                ui.colored_label(dot, "●");
+                ui.label(egui::RichText::new(name.as_str()).strong().monospace());
+                ui.label(egui::RichText::new(status.as_str()).color(self.muted_color()).small());
+            });
+            if !tools.is_empty() {
+                ui.indent("mcp_tools", |ui| {
+                    for t in &tools {
+                        let n = t.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                        let d = t.get("description").and_then(|x| x.as_str()).unwrap_or("");
+                        ui.label(
+                            egui::RichText::new(format!("• {n} — {d}"))
+                                .monospace()
+                                .small()
+                                .color(self.muted_color()),
+                        );
+                    }
+                });
+            }
+            ui.separator();
+        }
+        if ui.button("↻ Restart all MCP servers").clicked() {
+            for srv in &mut self.mcp_servers {
+                if let Some(c) = &mut srv.client {
+                    if let Ok(mut guard) = c.lock() {
+                        guard.close();
+                    }
+                }
+                srv.client = None;
+                srv.tools.clear();
+                srv.status = "restarting".into();
+            }
+            // respawn only configured servers (placeholder entries w/o command skipped)
+            let servers: Vec<McpServerCfg> = load_mcp_config(&self.paths.mcp);
+            let tx = self.ui_tx.clone();
+            for srv in servers {
+                std::thread::spawn({
+                    let tx = tx.clone();
+                    move || {
+                        let result = McpClient::spawn(&srv.name, &srv.command, &srv.args, &srv.env)
+                            .and_then(|mut c| c.list_tools().map(|tools| (Arc::new(Mutex::new(c)), tools)));
+                        let _ = tx.send(Msg::McpDone {
+                            name: srv.name.clone(),
+                            result,
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    // ---- Models tab ----
+    fn ui_models(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Models in ~/.FireWeb/models + repo")
+                .color(self.muted_color())
+                .small(),
+        );
+        ui.add_space(4.0);
+        let mut selected: Option<String> = None;
+        for m in &self.models {
+            ui.horizontal(|ui| {
+                let is_sel = self.cfg.model == m.path.to_string_lossy();
+                if ui
+                    .selectable_label(is_sel, egui::RichText::new(m.name.as_str()).monospace())
+                    .clicked()
+                {
+                    selected = Some(m.path.to_string_lossy().into_owned());
+                }
+                ui.label(
+                    egui::RichText::new(m.path.display().to_string())
+                        .monospace()
+                        .small()
+                        .color(self.muted_color()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{:.2} GB", m.size_gb))
+                            .small()
+                            .color(self.muted_color()),
+                    );
+                });
+            });
+        }
+        if let Some(p) = selected {
+            self.cfg.model = p;
+            self.save_cfg();
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Add model").strong());
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.model_path_input)
+                    .hint_text("Path to .fwb / .gguf")
+                    .desired_width(380.0),
+            );
+            if ui.button("Browse…").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Models", &["fwb", "gguf"])
+                    .pick_file()
+                {
+                    self.model_path_input = p.to_string_lossy().into_owned();
+                }
+            }
+            if ui.button("Add").clicked() && !self.model_path_input.trim().is_empty() {
+                self.add_model_path(self.model_path_input.trim().to_string());
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.hf_url_input)
+                    .hint_text("HuggingFace URL (repo or .gguf resolve link)")
+                    .desired_width(380.0),
+            );
+            if ui.button("Download+Convert").clicked() && !self.hf_url_input.trim().is_empty() {
+                self.hf_download(self.hf_url_input.trim().to_string());
+            }
+        });
+        if !self.op_log.is_empty() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Log:").small().color(self.muted_color()));
+            let log = self.op_log.clone();
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                ui.label(egui::RichText::new(log).monospace().small());
+            });
+        }
+    }
+
+    fn add_model_path(&self, raw: String) {
+        let tx = self.ui_tx.clone();
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let progress = |s: &str| {
+                let _ = tx.send(Msg::Status(s.to_string()));
+            };
+            let res = match models::add_local_model(&paths, &raw, &progress) {
+                models::AddOutcome::Added(p) => Ok(p),
+                models::AddOutcome::Failed(e) => Err(e),
+            };
+            let _ = tx.send(Msg::ModelOpDone(res));
+        });
+    }
+
+    fn hf_download(&self, url: String) {
+        let tx = self.ui_tx.clone();
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let progress = |s: &str| {
+                let _ = tx.send(Msg::Status(s.to_string()));
+            };
+            let res = match models::hf_add_model(&paths, &url, &progress) {
+                models::AddOutcome::Added(p) => Ok(p),
+                models::AddOutcome::Failed(e) => Err(e),
+            };
+            let _ = tx.send(Msg::ModelOpDone(res));
+        });
+    }
+
+    // ---- Settings tab ----
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Theme:");
+            egui::ComboBox::from_id_salt("theme")
+                .selected_text(&self.theme_sel)
+                .show_ui(ui, |ui| {
+                    for t in ["dark", "light", "midnight", "forest"] {
+                        if ui.selectable_label(self.theme_sel == t, t).clicked() {
+                            self.theme_sel = t.to_string();
+                            self.cfg.theme = t.to_string();
+                            self.save_cfg();
+                            self.apply_theme_static(ui.ctx());
+                        }
+                    }
+                });
+            ui.label("Accent:");
+            let mut acc = self.accent_input.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut acc).hint_text("#rrggbb").desired_width(90.0))
+                .changed()
+            {
+                self.accent_input = acc.clone();
+                self.cfg.accent = acc;
+                self.save_cfg();
+                self.apply_theme_static(ui.ctx());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Max tokens:");
+            let mut mt = self.max_tokens as i32;
+            if ui.add(egui::Slider::new(&mut mt, 1..=8192)).changed() {
+                self.max_tokens = mt.max(1) as u32;
+                self.cfg.max_tokens = self.max_tokens;
+                self.save_cfg();
+            }
+            ui.label("Agent steps:");
+            let mut st = self.agent_steps as i32;
+            if ui.add(egui::Slider::new(&mut st, 1..=64)).changed() {
+                self.agent_steps = st.max(1) as u32;
+                self.cfg.max_agent_steps = self.agent_steps;
+                self.save_cfg();
+            }
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Background").strong());
+        ui.horizontal(|ui| {
+            ui.label("Preset:");
+            let sel = if self.bg_preset.is_empty() { "none".to_string() } else { self.bg_preset.clone() };
+            egui::ComboBox::from_id_salt("bg_preset")
+                .selected_text(&sel)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(self.bg_preset.is_empty(), "none").clicked() {
+                        self.set_background(String::new());
+                    }
+                    for p in ["aurora", "sunset", "ocean", "forest"] {
+                        if ui.selectable_label(self.bg_preset == p, p).clicked() {
+                            self.set_background(format!("grad:{p}"));
+                        }
+                    }
+                });
+            ui.label("or image:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bg_path_input)
+                    .hint_text("path to image")
+                    .desired_width(220.0),
+            );
+            if ui.button("Browse…").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg"])
+                    .pick_file()
+                {
+                    self.bg_path_input = p.to_string_lossy().into_owned();
+                }
+            }
+            if ui.button("Use").clicked() && !self.bg_path_input.trim().is_empty() {
+                let p = self.bg_path_input.trim().to_string();
+                let dst = self
+                    .paths
+                    .backgrounds
+                    .join(PathBuf::from(&p).file_name().unwrap_or_default());
+                if std::fs::copy(&p, &dst).is_ok() {
+                    self.set_background(dst.to_string_lossy().into_owned());
+                } else {
+                    self.set_background(p);
+                }
+            }
+            if ui.button("Clear").clicked() {
+                self.set_background(String::new());
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "engine: {}   master: {}   agent_dir: {}",
+                if self.engine_ok { "kern-rust-cuda OK" } else { "kern-rust-cuda MISSING" },
+                if self.master_ok { "fireweb-master OK" } else { "fireweb-master MISSING" },
+                self.agent_dir_input,
+            ))
+            .small()
+            .color(self.muted_color()),
+        );
+        if ui.button("Save settings").clicked() {
+            self.save_cfg();
+            self.status_msg = "saved".into();
+        }
+    }
+
+    fn apply_theme_static(&self, ctx: &egui::Context) {
+        let (bg, panel, fg, muted) = theme_colors(&self.cfg.theme);
+        let mut style = (*ctx.style()).clone();
+        let mut v = style.visuals.clone();
+        v.window_fill = bg;
+        v.panel_fill = panel;
+        v.extreme_bg_color = bg;
+        v.faint_bg_color = panel;
+        v.override_text_color = Some(fg);
+        let accent = self.accent_color().unwrap_or(egui::Color32::from_rgb(0x7c, 0x5c, 0xff));
+        v.hyperlink_color = accent;
+        v.widgets.active.bg_fill = accent;
+        v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+        v.selection.bg_fill = accent;
+        v.window_stroke = egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.4));
+        style.visuals = v;
+        ctx.set_style(style);
+    }
+
+    fn set_background(&mut self, bg: String) {
+        if let Some(name) = bg.strip_prefix("grad:") {
+            self.bg_preset = name.to_string();
+            self.bg_path_input.clear();
+        } else {
+            self.bg_preset.clear();
+            self.bg_path_input = bg.clone();
+        }
+        self.cfg.background = bg;
+        self.save_cfg();
+        self.bg_key.clear();
+    }
+
+    // ---- status bar ----
+    fn status_bar(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if !self.vram.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("VRAM {} MiB", self.vram))
+                            .monospace()
+                            .small()
+                            .color(self.muted_color()),
+                    );
+                }
+                if let Some(tps) = self.last_tok_s {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("{tps:.1} tok/s"))
+                            .monospace()
+                            .small()
+                            .color(self.muted_color()),
+                    );
+                }
+                if self.chat_busy || self.agent_busy {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(if self.agent_busy { "agent running" } else { "generating" })
+                            .small()
+                            .color(self.muted_color()),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let model_name = PathBuf::from(&self.cfg.model)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "no model".into());
+                    ui.label(
+                        egui::RichText::new(model_name)
+                            .monospace()
+                            .small()
+                            .color(self.muted_color()),
+                    );
+                });
+            });
+        });
+    }
+
+    // ---- approval modal ----
+    fn approval_windows(&mut self, ctx: &egui::Context) {
+        if self.pending_approvals.is_empty() {
+            return;
+        }
+        let desc = self.pending_approvals[0].0.clone();
+        let mut allow = false;
+        let mut deny = false;
+        let mut open = true;
+        egui::Window::new("⚠ Agent approval")
+            .collapsible(false)
+            .resizable(true)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Agent wants to run:");
+                let mut d = desc.clone();
+                ui.add(
+                    egui::TextEdit::multiline(&mut d)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(420.0)
+                        .desired_rows(6)
+                        .interactive(false),
+                );
+                ui.horizontal(|ui| {
+                    allow = ui.button("Allow").clicked();
+                    deny = ui.button("Deny").clicked();
+                });
+            });
+        let answer = if allow {
+            Some(true)
+        } else if deny || !open {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(b) = answer {
+            let (_, respond) = self.pending_approvals.remove(0);
+            let _ = respond.send(b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_title("FireWeb"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "FireWeb",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
 }

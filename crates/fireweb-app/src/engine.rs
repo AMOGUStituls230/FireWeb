@@ -68,7 +68,7 @@ fn which(name: &str) -> Option<PathBuf> {
 
 pub fn scan_models(paths: &Paths) -> Vec<ModelInfo> {
     let mut out: Vec<ModelInfo> = Vec::new();
-    let mut push = |p: PathBuf, repo: bool, out: &mut Vec<ModelInfo>| {
+    let push = |p: PathBuf, repo: bool, out: &mut Vec<ModelInfo>| {
         if p.extension().and_then(|e| e.to_str()) != Some("fwb") {
             return;
         }

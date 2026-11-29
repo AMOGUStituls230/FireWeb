@@ -33,6 +33,7 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone)]
 pub struct Paths {
     pub data: PathBuf,
     pub models: PathBuf,

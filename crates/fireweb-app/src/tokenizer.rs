@@ -37,20 +37,14 @@ fn build_b2u() -> Vec<char> {
             n += 1;
         }
     }
-    bs.iter().zip(cs.iter()).map(|(&b, &c)| char::from_u32(c).unwrap()).collect()
+    bs.iter().zip(cs.iter()).map(|(_b, &c)| char::from_u32(c).unwrap()).collect()
 }
 
 // We can't use once_cell; build once per process via std::sync::Once.
-fn b2u_table() -> &'static Vec<char> {
-    // 256 entries — build once via a leaked Vec (process-lifetime is fine).
-    static mut TABLE: Option<Vec<char>> = None;
-    static INIT: std::sync::Once = std::sync::Once::new();
-    unsafe {
-        INIT.call_once(|| {
-            TABLE = Some(build_b2u());
-        });
-        TABLE.as_ref().unwrap()
-    }
+// indexed by byte -> unicode char; built once per process.
+fn b2u_table() -> &'static [char] {
+    static TABLE: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(build_b2u).as_slice()
 }
 
 fn u2b_map() -> HashMap<char, u8> {
@@ -190,12 +184,12 @@ impl FwbTokenizer {
             regex::Regex::new(&format!("({pat})")).ok()
         };
 
-        // GPT-2 style pre-tokenization pattern (same as python `gpt2_pat`).
-        // Letters: ASCII + Latin-1 + Cyrillic ranges used by the Python impl.
-        let letter = "A-Za-z\\u{00C0}-\\u{00D6}\\u{00D8}-\\u{00F6}\\u{00F8}-\\u{00FF}\\u{0401}\\u{0410}-\\u{044F}\\u{0451}";
-        let pretoken_re = regex::Regex::new(&format!(
-            r"'s|'t|'re|'ve|'m|'ll|'d| ?[{letter}]+| ?[0-9]| ?[^\s{letter}0-9]+|\s+(?!\S)|\s+"
-        ))
+        // GPT-2 pretokenizer (port of python tokenizer.py gpt2_pat).
+        // `\s+(?!\S)` lookahead is dropped: rust `regex` has no lookahead and
+        // both alternatives yield the same whitespace-run token anyway.
+        let pretoken_re = regex::Regex::new(
+            r"'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё]+| ?[0-9]| ?[^\sA-Za-z0-9А-Яа-яЁё]+|\s+",
+        )
         .ok();
 
         Ok(Self {

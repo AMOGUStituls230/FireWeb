@@ -128,10 +128,11 @@ pub fn hf_download(
 
 fn resolve_hf_file(url: &str) -> Result<String, String> {
     // Direct resolve URL already pointing at a file
-    if url.contains("/resolve/") && url.to_lowercase().ends_with(".gguf") {
+    let path_only = url.split('?').next().unwrap_or(url);
+    if url.contains("/resolve/") && path_only.to_lowercase().ends_with(".gguf") {
         return Ok(url.to_string());
     }
-    if url.to_lowercase().ends_with(".gguf") && url.contains("huggingface.co") {
+    if path_only.to_lowercase().ends_with(".gguf") && url.contains("huggingface.co") {
         // e.g. https://huggingface.co/user/repo/blob/main/x.gguf -> resolve
         if let Some(pos) = url.find("/blob/") {
             let mut u = url[..pos].to_string();
