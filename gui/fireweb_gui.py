@@ -26,8 +26,10 @@ REQUIRED = ["nicegui>=2.0", "pywebview>=5.0", "duckduckgo-search>=6.0", "pillow>
 
 
 def ensure_deps():
+    if getattr(sys, "frozen", False):
+        return  # deps are bundled into the exe
     missing = []
-    for pkg in ("nicegui", "pywebview", "duckduckgo_search", "PIL"):
+    for pkg in ("nicegui", "webview", "duckduckgo_search", "PIL"):
         try:
             __import__(pkg)
         except Exception:
