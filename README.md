@@ -2,6 +2,14 @@
 
 **High-speed 4/6/8/16-bit MoE & Dense LLM Inference Engine (`.fwb`) for Consumer GPUs (8 GB VRAM + 16 GB RAM)**
 
+[![FireWeb Promo Preview](marketing/promo.gif)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_en.mp4)
+
+> **Watch with Voiceover & Audio (1-click direct playback):**  
+> 🇺🇸 [English (`promo_en.mp4`)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_en.mp4) ·
+> 🇷🇺 [Русский (`promo_ru.mp4`)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_ru.mp4) ·
+> 🇨🇳 [中文 (`promo_zh.mp4`)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_zh.mp4)  
+> *(Tip for inline GitHub MP4 player with sound: drag `marketing/promo_*.mp4` into any GitHub Issue/PR draft and paste the generated `https://github.com/user-attachments/assets/...` URL on its own line below.)*
+
 FireWeb is a unified Rust + CUDA/PTX + AVX2 SIMD + Python (`transformers`-compatible) inference engine designed to run large Dense (up to 27B) and Mixture-of-Experts (MoE, 30B+) models on consumer hardware like an **NVIDIA RTX 3050 8 GB + 16 GB DDR4 RAM** without quality-destroying 1–3 bit quantization.
 
 ---
@@ -13,7 +21,8 @@ FireWeb is a unified Rust + CUDA/PTX + AVX2 SIMD + Python (`transformers`-compat
 - **Hybrid VRAM+RAM Split Execution (`crates/fireweb-hybrid`, `crates/fireweb-mmap`)**:
   - Measures real PCIe Gen 3 x8 (~6.5 GB/s) vs Dual-Channel DDR4 (~40 GB/s, **6.1x faster than PCIe**).
   - Uses `CpuInPlace` AVX2/FMA/F16C SIMD execution (`crates/fireweb-simd`) for `B=1` cold weights (transferring only 4–9 KB activations instead of gigabytes over PCIe), plus a `2 x 128 MiB` double-buffered async DMA ring for `B >= K` prefill & speculative verification.
-- **Pure-Rust `nvcuda.dll` + `sm_86` PTX Runtime (`crates/fireweb-cuda`)**: Zero `nvcc` dependency; runtime PTX JIT + CUDA Graph capture/replay. Loads real `.fwb` files end-to-end (GGUF dequant -> coalesced `Q4_FWB` requant -> VRAM) and decodes dense models at **~45-53 tok/s** on an RTX 3050 — use via `kern-rust-cuda.exe run model.fwb` or `fireweb run model.fwb --engine rust` (greedy, dense models only).
+- **Pure-Rust `nvcuda.dll` + `sm_86` PTX Runtime (`crates/fireweb-cuda`)**: Zero `nvcc` dependency; runtime PTX JIT + double-buffered Ping-Pong CUDA Graph capture/replay (`SREQ` live token streaming). Loads `.fwb` files end-to-end (~2.1s) and decodes `Qwen3-4B` (FP16 KV) at **81–82.3 tok/s** in real chat and `Ling-3.0-tiny` (MoE) at **214.2 tok/s** on an RTX 3050.
+- **Native Desktop App (`crates/fireweb-app`)**: Minimalist `egui` desktop GUI with live token streaming, `Params` sliders (Max tokens, Context length, Repeat penalty, No-repeat n-gram, CPU threads, Agent steps, System prompt), persistent `serve` prefix-KV reuse, Agent mode, and MCP server support.
 - **Fused Paged & Quantized FlashDecoding (`python/fireweb/flash/`)**: Runtime NVRTC INT4/INT8/FP16 paged KV-cache + CUDA Graph decode (up to **3.76x KV VRAM savings**).
 - **`transformers`-Compatible Python API & Rich CLI (`python/fireweb/`, `python/fireweb_cli/`)**:
   - Drop-in `AutoModelForCausalLM`, `AutoTokenizer` (with `enable_thinking=False` default), `TextIteratorStreamer`, `pipeline()`, and OpenAI-compatible SSE server.

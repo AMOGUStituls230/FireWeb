@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub model: String,
     pub max_tokens: u32,
+    pub rep_penalty: f32,
+    pub no_repeat_ngram: u32,
+    pub max_seq: u32,
+    pub threads: u32,
+    pub system_prompt: String,
     pub theme: String,        // dark | light | midnight | forest
     pub accent: String,       // "#rrggbb" or ""
     pub background: String,   // "" | file path | "grad:<name>"
@@ -21,6 +26,11 @@ impl Default for Config {
         Self {
             model: String::new(),
             max_tokens: 512,
+            rep_penalty: 1.0,
+            no_repeat_ngram: 0,
+            max_seq: 4096,
+            threads: 0,
+            system_prompt: "You are a helpful assistant.".into(),
             theme: "dark".into(),
             accent: String::new(),
             background: String::new(),
@@ -103,6 +113,21 @@ impl Paths {
                 }
                 if let Some(v) = loaded.get("max_tokens").and_then(|v| v.as_u64()) {
                     cfg.max_tokens = v as u32;
+                }
+                if let Some(v) = loaded.get("rep_penalty").and_then(|v| v.as_f64()) {
+                    cfg.rep_penalty = (v as f32).clamp(1.0, 2.0);
+                }
+                if let Some(v) = loaded.get("no_repeat_ngram").and_then(|v| v.as_u64()) {
+                    cfg.no_repeat_ngram = v as u32;
+                }
+                if let Some(v) = loaded.get("max_seq").and_then(|v| v.as_u64()) {
+                    cfg.max_seq = (v as u32).max(512);
+                }
+                if let Some(v) = loaded.get("threads").and_then(|v| v.as_u64()) {
+                    cfg.threads = v as u32;
+                }
+                if let Some(v) = loaded.get("system_prompt").and_then(|v| v.as_str()) {
+                    cfg.system_prompt = v.to_string();
                 }
                 if let Some(v) = loaded.get("theme").and_then(|v| v.as_str()) {
                     cfg.theme = v.to_string();

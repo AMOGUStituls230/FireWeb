@@ -1,16 +1,18 @@
 # FireWeb — Local AI. Raw Speed. Zero Cloud.
 
-![FireWeb hero](assets/hero.gif)
+[![FireWeb Demo](promo.gif)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_en.mp4)
+
+> **Video with Voiceover:** 🇺🇸 [English](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_en.mp4) · 🇷🇺 [Русский](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_ru.mp4) · 🇨🇳 [中文](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_zh.mp4)
 
 FireWeb is a **hand-tuned CUDA inference engine** for local LLMs. No cloud. No subscriptions. Your GPU, your model, your speed.
 
-## The numbers (RTX 3050 8GB, Q4_K_M, ctx=4096, real chat prompts)
+## The numbers (RTX 3050 8GB, Q4_K_M, ctx=4096, FP16 KV, real chat)
 
 ![Decode speed](assets/speed.png)
 
 | Model | FireWeb | Ollama | llama.cpp | vs Ollama |
 |---|---|---|---|---|
-| **Qwen3-4B** | **74.5 tok/s** | 63.0 | 65.5 | **+18%** |
+| **Qwen3-4B** | **82.3 tok/s** | 63.0 | 65.5 | **+31%** |
 | **Ling-3.0-tiny (MoE)** | **214.2 tok/s** | 123.4 | 139.0 | **+74%** |
 
 ![VRAM footprint](assets/vram.png)

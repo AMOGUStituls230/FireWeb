@@ -1,0 +1,72 @@
+[
+  {
+    "id": "code_py",
+    "lang": "en",
+    "category": "code",
+    "prompt": "Write a Python function that returns the Fibonacci sequence up to n terms. Keep it short.",
+    "sanity": "Should contain 'def', a loop or recursion, and mention of list/append. No refusal, no rambling."
+  },
+  {
+    "id": "math_ru",
+    "lang": "ru",
+    "category": "math",
+    "prompt": "Реши задачу: поезд шёл 3 часа со скоростью 60 км/ч, потом 2 часа со скоростью 80 км/ч. Какой путь он прошёл всего? Покажи вычисления.",
+    "sanity": "Answer must be 340 км (180+160). Should show the two leg computations. Russian output preferred."
+  },
+  {
+    "id": "creative_en",
+    "lang": "en",
+    "category": "creative",
+    "prompt": "Write a two-sentence story about a robot who discovers music for the first time.",
+    "sanity": "Two sentences, coherent narrative, no lists or headers."
+  },
+  {
+    "id": "factual_ru",
+    "lang": "ru",
+    "category": "factual",
+    "prompt": "Какая столица Австралии? Ответь одним предложением.",
+    "sanity": "Must say Канберра (Canberra), NOT Sydney. One sentence."
+  },
+  {
+    "id": "reason_en",
+    "lang": "en",
+    "category": "reasoning",
+    "prompt": "Alice is taller than Bob. Bob is taller than Carol. Dave is shorter than Carol. Who is the shortest? Explain briefly.",
+    "sanity": "Correct chain: Alice > Bob > Carol > Dave, so Dave is shortest. Brief justification."
+  },
+  {
+    "id": "translate",
+    "lang": "ru",
+    "category": "translation",
+    "prompt": "Переведи на английский: «Кот сидел на тёплом подоконнике и смотрел в окно».",
+    "sanity": "Fluent English translation preserving meaning; no Russian left untranslated."
+  },
+  {
+    "id": "explain_en",
+    "lang": "en",
+    "category": "explanation",
+    "prompt": "Explain the difference between TCP and UDP in three bullet points.",
+    "sanity": "Three bullets, mentions reliability/ordering/handshake for TCP vs speed/connectionless for UDP."
+  },
+  {
+    "id": "summarize",
+    "lang": "en",
+    "category": "summarization",
+    "prompt": "Summarize in one sentence: 'The committee met on Tuesday to discuss the budget. After three hours of debate they approved a 5% increase in funding for schools, but postponed the road repair program until next quarter.'",
+    "sanity": "One sentence capturing: budget meeting, approved 5% school funding, postponed roads."
+  },
+  {
+    "id": "debug_ru",
+    "lang": "ru",
+    "category": "debug",
+    "prompt": "В этом коде ошибка: `def avg(xs): return sum(xs) / len(xs)`. Что сломается при пустом списке и как исправить?",
+    "sanity": "Must identify ZeroDivisionError on empty list and suggest a guard (if not xs / return 0 / raise)."
+  },
+  {
+    "id": "logic",
+    "lang": "en",
+    "category": "logic",
+    "prompt": "All bloops are razzies. All razzies are lazzies. Tom is a bloop. Is Tom a lazzy? Answer yes or no and why.",
+    "sanity": "Must answer yes via transitivity (bloop -> razzie -> lazzy)."
+  }
+]

@@ -1,16 +1,18 @@
 # FireWeb — 本地 AI · 纯粹速度 · 零云端
 
-![FireWeb hero](assets/hero.gif)
+[![FireWeb Demo](promo.gif)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_zh.mp4)
+
+> **含配音视频：** 🇨🇳 [中文](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_zh.mp4) · 🇺🇸 [English](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_en.mp4) · 🇷🇺 [Русский](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_ru.mp4)
 
 FireWeb 是为本地大模型打造的**手工调优 CUDA 推理引擎**。无云端、无订阅。你的 GPU，你的模型，你的速度。
 
-## 数据（RTX 3050 8GB，Q4_K_M，ctx=4096，真实对话）
+## 数据（RTX 3050 8GB，Q4_K_M，ctx=4096，FP16 KV，真实对话）
 
 ![解码速度](assets/speed.png)
 
 | 模型 | FireWeb | Ollama | llama.cpp | 对比 Ollama |
 |---|---|---|---|---|
-| **Qwen3-4B** | **74.5 tok/s** | 63.0 | 65.5 | **+18%** |
+| **Qwen3-4B** | **82.3 tok/s** | 63.0 | 65.5 | **+31%** |
 | **Ling-3.0-tiny (MoE)** | **214.2 tok/s** | 123.4 | 139.0 | **+74%** |
 
 ![显存占用](assets/vram.png)

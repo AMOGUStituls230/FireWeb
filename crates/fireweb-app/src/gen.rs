@@ -72,13 +72,17 @@ pub struct ServeProcess {
 
 impl ServeProcess {
     /// Spawn `kern serve <model>` and wait for the READY line.
-    pub fn spawn(model_path: &Path, max_seq: u32) -> Result<Self, String> {
+    pub fn spawn_with_threads(model_path: &Path, max_seq: u32, threads: u32) -> Result<Self, String> {
         let exe = kern_exe().ok_or_else(|| {
             "kern-rust-cuda.exe not found".to_string()
         })?;
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8);
+        let threads = if threads > 0 {
+            threads as usize
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+        };
         let mut child = Command::new(&exe)
             .arg("serve")
             .arg(model_path)
@@ -103,6 +107,10 @@ impl ServeProcess {
         Ok(s)
     }
 
+    pub fn spawn(model_path: &Path, max_seq: u32) -> Result<Self, String> {
+        Self::spawn_with_threads(model_path, max_seq, 0)
+    }
+
     fn wait_ready(&mut self) -> Result<(), String> {
         // stdout may contain load diagnostics before READY; scan for it.
         let mut line = String::new();
@@ -122,11 +130,33 @@ impl ServeProcess {
         Err("serve READY timeout".into())
     }
 
-    /// One request: returns generated ids + client-measured tok/s.
+    /// One request: returns generated ids + server/client tok/s.
     pub fn request(
         &mut self,
         prompt_ids: &[u32],
         max_tokens: u32,
+    ) -> Result<(Vec<u32>, Option<f64>), String> {
+        self.request_stream(prompt_ids, max_tokens, |_| {})
+    }
+
+    /// Streaming request (`SREQ`) with explicit sampling penalties: invokes `on_tok(tid)`
+    /// as tokens arrive live, then returns `(all_ids, tok_per_s)`.
+    pub fn request_stream<F: FnMut(u32)>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: u32,
+        on_tok: F,
+    ) -> Result<(Vec<u32>, Option<f64>), String> {
+        self.request_stream_opts(prompt_ids, max_tokens, 1.0, 0, on_tok)
+    }
+
+    pub fn request_stream_opts<F: FnMut(u32)>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: u32,
+        rep_penalty: f32,
+        no_repeat_ngram: u32,
+        mut on_tok: F,
     ) -> Result<(Vec<u32>, Option<f64>), String> {
         STOPPED.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut g) = CURRENT_PID.lock() {
@@ -138,7 +168,7 @@ impl ServeProcess {
             .map(|t| t.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let req = format!("REQ {max_tokens} 1.0 0 {ids_arg}\n");
+        let req = format!("SREQ {max_tokens} {rep_penalty:.3} {no_repeat_ngram} {ids_arg}\n");
         let res = (|| -> Result<(Vec<u32>, Option<f64>), String> {
             self.stdin
                 .write_all(req.as_bytes())
@@ -155,10 +185,15 @@ impl ServeProcess {
                     return Err("serve closed stdout".into());
                 }
                 let l = line.trim_end();
+                if let Some(tok_s) = l.strip_prefix("TOK ") {
+                    if let Ok(tid) = tok_s.trim().parse::<u32>() {
+                        on_tok(tid);
+                    }
+                    continue;
+                }
                 if let Some(rest) = l.strip_prefix("OK ") {
                     let mut it = rest.split_whitespace();
                     let _n: usize = it.next().unwrap_or("0").parse().unwrap_or(0);
-                    // second field: server-measured decode tok/s
                     let tps = it.next().and_then(|t| t.parse::<f64>().ok());
                     let ids: Vec<u32> = it.filter_map(|t| t.parse::<u32>().ok()).collect();
                     return Ok((ids, tps.filter(|v| *v > 0.0)));
@@ -166,7 +201,6 @@ impl ServeProcess {
                 if let Some(msg) = l.strip_prefix("ERR ") {
                     return Err(format!("serve: {msg}"));
                 }
-                // skip noise lines
             }
         })();
         if let Ok(mut g) = CURRENT_PID.lock() {
@@ -213,7 +247,7 @@ pub fn generate(
         .collect::<Vec<_>>()
         .join(",");
 
-    let mut child = Command::new(&exe)
+    let child = Command::new(&exe)
         .arg("run")
         .arg(model_path)
         .arg("--ids")

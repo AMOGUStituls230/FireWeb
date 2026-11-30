@@ -213,11 +213,73 @@ class RustEngineSession:
         if line.startswith("OK "):
             parts = line.split()
             n = int(parts[1]) if len(parts) > 1 else 0
-            ids = [int(x) for x in parts[2 : 2 + n]]
+            # Protocol is `OK <n> <tps> <id0>...` (len >= 3 + n); also tolerate
+            # legacy `OK <n> <id0>...` if a third-party/test stub omits <tps>.
+            if len(parts) >= 3 + n:
+                try:
+                    self.last_tok_per_s = float(parts[2])
+                except ValueError:
+                    self.last_tok_per_s = None
+                id_start = 3
+            else:
+                self.last_tok_per_s = None
+                id_start = 2
+            ids = [int(x) for x in parts[id_start : id_start + n]]
             return ids
         if line.startswith("ERR"):
             raise RuntimeError(f"kern-rust-cuda serve error: {line[4:].strip()}")
         raise RuntimeError(f"kern-rust-cuda serve: unexpected reply: {line[:200]!r}")
+
+    def generate_stream(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        on_token: Any = None,
+        *,
+        rep_penalty: float = 1.0,
+        no_repeat_ngram: int = 0,
+    ) -> list[int]:
+        """Streaming SREQ variant: invokes `on_token(tid)` as tokens arrive, then returns ids."""
+        if not prompt_ids:
+            raise ValueError("empty prompt_ids")
+        ids_arg = ",".join(str(int(t)) for t in prompt_ids)
+        req = f"SREQ {int(max_tokens)} {float(rep_penalty)} {int(no_repeat_ngram)} {ids_arg}\n"
+        try:
+            self._stdin.write(req)
+            self._stdin.flush()
+            while True:
+                line = self._stdout.readline()
+                if not line:
+                    err = ""
+                    try:
+                        err = self._proc.stderr.read() if self._proc.stderr else ""
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"kern-rust-cuda serve exited (rc={self._proc.poll()}):\n{err}"
+                    )
+                line = line.strip()
+                if line.startswith("TOK "):
+                    if on_token is not None:
+                        on_token(int(line[4:].strip()))
+                    continue
+                if line.startswith("OK "):
+                    parts = line.split()
+                    n = int(parts[1]) if len(parts) > 1 else 0
+                    if len(parts) >= 3 + n:
+                        try:
+                            self.last_tok_per_s = float(parts[2])
+                        except ValueError:
+                            self.last_tok_per_s = None
+                        id_start = 3
+                    else:
+                        self.last_tok_per_s = None
+                        id_start = 2
+                    return [int(x) for x in parts[id_start : id_start + n]]
+                if line.startswith("ERR"):
+                    raise RuntimeError(f"kern-rust-cuda serve error: {line[4:].strip()}")
+        except (BrokenPipeError, OSError) as e:
+            raise RuntimeError(f"kern-rust-cuda serve pipe broken: {e}") from e
 
     def ping(self) -> bool:
         try:

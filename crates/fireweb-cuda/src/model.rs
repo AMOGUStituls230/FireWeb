@@ -13,7 +13,10 @@ pub struct Kernels<'a> {
     pub quant_gemv_q4_0: CudaFunction<'a>,
     pub quant_gemv_q4_fwb: CudaFunction<'a>,
     pub quant_gemv_q4_fwb_mr: CudaFunction<'a>,
+    #[allow(dead_code)]
     pub quant_gemv_q4_fwb_mrp: CudaFunction<'a>,
+    pub quant_gemv_q4_fwb_mrp_d1: CudaFunction<'a>,
+    pub rmsnorm_gemv_q4_fwb_mrp_d1_persist: CudaFunction<'a>,
     pub quant_gemv_q4_fwb_mrp_swiglu: CudaFunction<'a>,
     pub rmsnorm_gemv_q4_fwb_mrp: CudaFunction<'a>,
     pub quant_gemv_q4_fwb_mrp_indexed: CudaFunction<'a>,
@@ -25,6 +28,8 @@ pub struct Kernels<'a> {
     pub weighted_add_f32: CudaFunction<'a>,
     pub qk_rmsnorm_f32: CudaFunction<'a>,
     pub gqa_attn_gqa_f16: CudaFunction<'a>,
+    pub gqa_attn_gqa_merged_f16: CudaFunction<'a>,
+    pub qk_rope_kv_batch_f16: CudaFunction<'a>,
     pub gqa_merge_f32: CudaFunction<'a>,
     pub argmax_f32: CudaFunction<'a>,
     pub token_count_bump: CudaFunction<'a>,
@@ -80,6 +85,7 @@ pub struct Kernels<'a> {
     // Batched-prefill kernels (see ptx::extra_ptx)
     pub rmsnorm_rows_f32: CudaFunction<'a>,
     pub vec_copy_f32: CudaFunction<'a>,
+    pub swiglu_batch_f32: CudaFunction<'a>,
     pub gemm_q4_fwb_mrp_m4: CudaFunction<'a>,
     pub gemm_q4_fwb_mrp_m8: CudaFunction<'a>,
     pub gemm_q4_fwb_mrp_m16: CudaFunction<'a>,
@@ -97,6 +103,8 @@ impl<'a> Kernels<'a> {
             quant_gemv_q4_fwb: module.get_fn("quant_gemv_q4_fwb")?,
             quant_gemv_q4_fwb_mr: module.get_fn("quant_gemv_q4_fwb_mr")?,
             quant_gemv_q4_fwb_mrp: module.get_fn("quant_gemv_q4_fwb_mrp")?,
+            quant_gemv_q4_fwb_mrp_d1: module.get_fn("quant_gemv_q4_fwb_mrp_d1")?,
+            rmsnorm_gemv_q4_fwb_mrp_d1_persist: module.get_fn("rmsnorm_gemv_q4_fwb_mrp_d1_persist")?,
             quant_gemv_q4_fwb_mrp_swiglu: module.get_fn("quant_gemv_q4_fwb_mrp_swiglu")?,
             rmsnorm_gemv_q4_fwb_mrp: module.get_fn("rmsnorm_gemv_q4_fwb_mrp")?,
             quant_gemv_q4_fwb_mrp_indexed: module.get_fn("quant_gemv_q4_fwb_mrp_indexed")?,
@@ -108,6 +116,12 @@ impl<'a> Kernels<'a> {
             weighted_add_f32: module.get_fn("weighted_add_f32")?,
             qk_rmsnorm_f32: module.get_fn("qk_rmsnorm_f32")?,
             gqa_attn_gqa_f16: module.get_fn("gqa_attn_gqa_f16")?,
+            gqa_attn_gqa_merged_f16: {
+                let f = module.get_fn("gqa_attn_gqa_merged_f16")?;
+                f.set_preferred_smem_carveout(100);
+                f
+            },
+            qk_rope_kv_batch_f16: module.get_fn("qk_rope_kv_batch_f16")?,
             gqa_merge_f32: module.get_fn("gqa_merge_f32")?,
             argmax_f32: module.get_fn("argmax_f32")?,
             token_count_bump: module.get_fn("token_count_bump")?,
@@ -153,6 +167,7 @@ impl<'a> Kernels<'a> {
             gqa_attn_gqa_q8: module.get_fn("gqa_attn_gqa_q8")?,
             rmsnorm_rows_f32: module.get_fn("rmsnorm_rows_f32")?,
             vec_copy_f32: module.get_fn("vec_copy_f32")?,
+            swiglu_batch_f32: module.get_fn("swiglu_batch_f32")?,
             gemm_q4_fwb_mrp_m4: module.get_fn("gemm_q4_fwb_mrp_m4")?,
             gemm_q4_fwb_mrp_m8: module.get_fn("gemm_q4_fwb_mrp_m8")?,
             gemm_q4_fwb_mrp_m16: module.get_fn("gemm_q4_fwb_mrp_m16")?,
@@ -395,9 +410,54 @@ impl<'a> Kernels<'a> {
             &mut p_res as *mut u64 as *mut c_void,
         ];
         unsafe {
-            self.quant_gemv_q4_fwb_mrp.launch(
-                (rows.div_ceil(16), 1, 1),
-                (128, 1, 1),
+            // Depth-1 prefetch (40 regs/thread) + 2 warps/block (64 threads,
+            // 8 rows/block): hits 100% SM occupancy headroom and halves wave-tail
+            // imbalance on 20-SM GPUs vs 16-row blocks.
+            self.quant_gemv_q4_fwb_mrp_d1.launch(
+                (rows.div_ceil(8), 1, 1),
+                (64, 1, 1),
+                0,
+                stream.stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// Persistent SMEM-cached (optional RMSNorm) + Q4_FWB depth-1 GEMV.
+    /// Grid: (80,1,1), Block: (256,1,1) -> 4 blocks/SM on 20-SM GPUs. Requires cols <= 2560, cols % 256 == 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q4_fwb_mrp_d1_persist(
+        &self,
+        stream: &CudaStream<'_>,
+        y: u64,
+        w: u64,
+        x: u64,
+        wn: u64,
+        mut rows: u32,
+        cols: u32,
+        res: u64,
+        mut eps: f32,
+    ) -> Result<(), String> {
+        let mut n_super = cols / Q4_FWB_BLOCK_SIZE as u32;
+        let mut p_y = y;
+        let mut p_w = w;
+        let mut p_x = x;
+        let mut p_wn = wn;
+        let mut p_res = res;
+        let mut params = [
+            &mut p_y as *mut u64 as *mut c_void,
+            &mut p_w as *mut u64 as *mut c_void,
+            &mut p_x as *mut u64 as *mut c_void,
+            &mut p_wn as *mut u64 as *mut c_void,
+            &mut rows as *mut u32 as *mut c_void,
+            &mut n_super as *mut u32 as *mut c_void,
+            &mut p_res as *mut u64 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            self.rmsnorm_gemv_q4_fwb_mrp_d1_persist.launch(
+                (80, 1, 1),
+                (256, 1, 1),
                 0,
                 stream.stream,
                 &mut params,
@@ -1121,6 +1181,83 @@ impl<'a> Kernels<'a> {
         }
     }
 
+    /// Fused grouped GQA attention + atomic last-split parallel merge into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attn_merged(
+        &self,
+        stream: &CudaStream<'_>,
+        out: u64,
+        q: u64,
+        kc: u64,
+        vc: u64,
+        part: u64,
+        cnt: u64,
+        mut n_q_heads: u32,
+        mut n_kv_heads: u32,
+        mut head_dim: u32,
+        mut max_seq: u32,
+        iop: u64,
+        mut n_splits: u32,
+        mut inv_sqrt_d: f32,
+    ) -> Result<(), String> {
+        let mut p_out = out;
+        let mut p_q = q;
+        let mut p_kc = kc;
+        let mut p_vc = vc;
+        let mut p_part = part;
+        let mut p_cnt = cnt;
+        let mut p_iop = iop;
+        let mut params = [
+            &mut p_out as *mut u64 as *mut c_void,
+            &mut p_q as *mut u64 as *mut c_void,
+            &mut p_kc as *mut u64 as *mut c_void,
+            &mut p_vc as *mut u64 as *mut c_void,
+            &mut p_part as *mut u64 as *mut c_void,
+            &mut p_cnt as *mut u64 as *mut c_void,
+            &mut n_q_heads as *mut u32 as *mut c_void,
+            &mut n_kv_heads as *mut u32 as *mut c_void,
+            &mut head_dim as *mut u32 as *mut c_void,
+            &mut max_seq as *mut u32 as *mut c_void,
+            &mut p_iop as *mut u64 as *mut c_void,
+            &mut n_splits as *mut u32 as *mut c_void,
+            &mut inv_sqrt_d as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            self.gqa_attn_gqa_merged_f16.launch(
+                (n_kv_heads, n_splits, 1),
+                (256, 1, 1),
+                0,
+                stream.stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn swiglu_batch(
+        &self,
+        stream: &CudaStream<'_>,
+        gu: u64,
+        mut inter: u32,
+        m: u32,
+        mut stride_elems: u32,
+    ) -> Result<(), String> {
+        let mut p_gu = gu;
+        let mut params = [
+            &mut p_gu as *mut u64 as *mut c_void,
+            &mut inter as *mut u32 as *mut c_void,
+            &mut stride_elems as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.swiglu_batch_f32.launch(
+                (inter.div_ceil(1024).max(1), m.max(1), 1),
+                (256, 1, 1),
+                0,
+                stream.stream,
+                &mut params,
+            )
+        }
+    }
+
     /// Grouped GQA attention with Q8_0 KV cache: one block per (kv_head, seq_split);
     /// all query heads sharing a KV head reuse one staged K/V tile. Writes partials.
     #[allow(clippy::too_many_arguments)]
@@ -1371,6 +1508,62 @@ impl<'a> Kernels<'a> {
         unsafe {
             self.qk_rope_kv_f16.launch(
                 (n_q_heads + n_kv_heads, 1, 1),
+                (head_dim / 2, 1, 1),
+                0,
+                stream.stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused batched per-head QK RMSNorm + RoPE + FP16 KV-cache write for m rows in qkv.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rope_kv_batch(
+        &self,
+        stream: &CudaStream<'_>,
+        qkv: u64,
+        qw: u64,
+        kw: u64,
+        kc: u64,
+        vc: u64,
+        iop_arr: u64,
+        n_q_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_seq: u32,
+        theta: f32,
+        eps: f32,
+        m: u32,
+    ) -> Result<(), String> {
+        let mut p_qkv = qkv;
+        let mut p_qw = qw;
+        let mut p_kw = kw;
+        let mut p_kc = kc;
+        let mut p_vc = vc;
+        let mut p_iop = iop_arr;
+        let mut p_nq = n_q_heads;
+        let mut p_nkv = n_kv_heads;
+        let mut p_hd = head_dim;
+        let mut p_ms = max_seq;
+        let mut p_theta = theta;
+        let mut p_eps = eps;
+        let mut params = [
+            &mut p_qkv as *mut u64 as *mut c_void,
+            &mut p_qw as *mut u64 as *mut c_void,
+            &mut p_kw as *mut u64 as *mut c_void,
+            &mut p_kc as *mut u64 as *mut c_void,
+            &mut p_vc as *mut u64 as *mut c_void,
+            &mut p_iop as *mut u64 as *mut c_void,
+            &mut p_nq as *mut u32 as *mut c_void,
+            &mut p_nkv as *mut u32 as *mut c_void,
+            &mut p_hd as *mut u32 as *mut c_void,
+            &mut p_ms as *mut u32 as *mut c_void,
+            &mut p_theta as *mut f32 as *mut c_void,
+            &mut p_eps as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            self.qk_rope_kv_batch_f16.launch(
+                (n_q_heads + n_kv_heads, m, 1),
                 (head_dim / 2, 1, 1),
                 0,
                 stream.stream,
@@ -2760,10 +2953,10 @@ pub fn attention_splits(max_seq: u32) -> u32 {
             return n.clamp(1, ATTENTION_SPLITS_MAX);
         }
     }
-    if max_seq <= 512 {
+    if max_seq <= 640 {
         4
-    } else if max_seq <= 2048 {
-        8
+    } else if max_seq <= 2560 {
+        5
     } else {
         ATTENTION_SPLITS_MAX
     }
@@ -2799,7 +2992,8 @@ pub fn attn_group_eligible(cfg: &TransformerConfig) -> bool {
         && (64..=128).contains(&cfg.head_dim)
 }
 
-/// Element count of the attention partials scratch buffer.
+/// Element count of the attention partials scratch buffer (plus trailing
+/// per-kv-head atomic completion counters for `gqa_attn_gqa_merged_f16`).
 pub fn attn_part_elems(cfg: &TransformerConfig) -> usize {
     let ng = if attn_group_eligible(cfg) {
         (cfg.n_q_heads / cfg.n_kv_heads) as usize
@@ -2810,6 +3004,21 @@ pub fn attn_part_elems(cfg: &TransformerConfig) -> usize {
         * cfg.n_kv_heads as usize
         * ng
         * (cfg.head_dim as usize + 2)
+        + cfg.n_kv_heads.max(1) as usize
+}
+
+/// Byte offset from `attn_part.ptr` to the `n_kv_heads` atomic arrival counters.
+pub fn attn_cnt_offset_bytes(cfg: &TransformerConfig) -> u64 {
+    let ng = if attn_group_eligible(cfg) {
+        (cfg.n_q_heads / cfg.n_kv_heads) as usize
+    } else {
+        1
+    };
+    (ATTENTION_SPLITS_MAX as usize
+        * cfg.n_kv_heads as usize
+        * ng
+        * (cfg.head_dim as usize + 2)
+        * 4) as u64
 }
 
 impl<'a> TransformerEngine<'a> {
@@ -2896,6 +3105,7 @@ impl<'a> TransformerEngine<'a> {
         let expert_indices = ctx.alloc_f32(cfg.top_k.max(1) as usize)?;
         let expert_weights = ctx.alloc_f32(cfg.top_k.max(1) as usize)?;
         let attn_part = ctx.alloc_f32(attn_part_elems(&cfg))?;
+        attn_part.zero()?;
         let iop = ctx.alloc_bytes(8)?;
         let iop_pinned = ctx.alloc_pinned(8)?;
         let max_cols = h
@@ -3036,17 +3246,28 @@ impl<'a> TransformerEngine<'a> {
             .unwrap_or(true);
         let moe_split_env = std::env::var_os("FIREWEB_MOE_SPLIT").is_some();
 
-        // Fused rmsnorm->GEMV eligibility: packed mrp GEMV path, no dp4a
-        // quantization, and h small enough for the kernel's 4096-float smem
-        // staging with cols % 256 == 0 (required for exact n = n_super*256).
-        let fuse_rms = packed && !dp4a && h <= 4096 && h % 256 == 0;
-        // Fused SwiGLU->wdown eligibility: packed mrp weights, non-dp4a (the
-        // q8_1-quantized path needs materialized activations), non-splitk
-        // (splitk reads the swiglu output from gmem), and cols % 256 == 0.
-        let fuse_wd = packed && !dp4a && !splitk && inter % 256 == 0;
+        // Fused rmsnorm->GEMV and SwiGLU->wdown are opt-in: on RTX 3050 (sm_86),
+        // standalone rmsnorm + mrp GEMV is ~1.86 ms/tok faster because
+        // rmsnorm_gemv_q4_fwb_mrp repeats RMSNorm in every block (16KB smem)
+        // and mrp_swiglu adds exp2/rcp ALU pressure inside the GEMV loop.
+        let persist_rms = packed
+            && !dp4a
+            && !splitk
+            && h <= 2560
+            && h % 256 == 0;
+        let fuse_rms = packed
+            && !dp4a
+            && h <= 4096
+            && h % 256 == 0
+            && std::env::var_os("FIREWEB_FUSE_RMS").is_some();
+        let fuse_wd = packed
+            && !dp4a
+            && !splitk
+            && inter % 256 == 0
+            && std::env::var_os("FIREWEB_FUSE_SWIGLU").is_some();
         for layer in &self.layers {
             // 1. Attention RMSNorm (fused into the wqkv GEMV when eligible)
-            let fuse_an = fuse_rms
+            let fuse_an = (fuse_rms || persist_rms)
                 && layer.kda.is_none()
                 && layer.mla.is_none()
                 && layer.wqkv.is_some();
@@ -3432,17 +3653,31 @@ impl<'a> TransformerEngine<'a> {
                     }
                 } else if let Some(ref w) = layer.wqkv {
                     if fuse_an {
-                        kernels.gemv_q4_fwb_mrp_rmsnorm(
-                            stream,
-                            self.q.ptr,
-                            w.ptr,
-                            self.x.ptr,
-                            layer.attn_norm_w.ptr,
-                            q_dim + 2 * kv_dim,
-                            h,
-                            0,
-                            self.cfg.rms_eps,
-                        )?;
+                        if persist_rms {
+                            kernels.gemv_q4_fwb_mrp_d1_persist(
+                                stream,
+                                self.q.ptr,
+                                w.ptr,
+                                self.x.ptr,
+                                layer.attn_norm_w.ptr,
+                                q_dim + 2 * kv_dim,
+                                h,
+                                0,
+                                self.cfg.rms_eps,
+                            )?;
+                        } else {
+                            kernels.gemv_q4_fwb_mrp_rmsnorm(
+                                stream,
+                                self.q.ptr,
+                                w.ptr,
+                                self.x.ptr,
+                                layer.attn_norm_w.ptr,
+                                q_dim + 2 * kv_dim,
+                                h,
+                                0,
+                                self.cfg.rms_eps,
+                            )?;
+                        }
                     } else {
                         gemv(
                             self.q.ptr,
@@ -3551,13 +3786,25 @@ impl<'a> TransformerEngine<'a> {
                             splits,
                             inv_sqrt_d,
                         )?;
-                    } else {
-                        kernels.gqa_attn_group(
+                        kernels.gqa_merge(
                             stream,
+                            self.attn_out.ptr,
+                            self.attn_part.ptr,
+                            self.cfg.n_q_heads,
+                            self.cfg.n_kv_heads,
+                            self.cfg.head_dim,
+                            splits,
+                        )?;
+                    } else {
+                        let cnt_ptr = self.attn_part.ptr + attn_cnt_offset_bytes(&self.cfg);
+                        kernels.gqa_attn_merged(
+                            stream,
+                            self.attn_out.ptr,
                             self.q.ptr,
                             layer.k_cache.ptr,
                             layer.v_cache.ptr,
                             self.attn_part.ptr,
+                            cnt_ptr,
                             self.cfg.n_q_heads,
                             self.cfg.n_kv_heads,
                             self.cfg.head_dim,
@@ -3567,15 +3814,6 @@ impl<'a> TransformerEngine<'a> {
                             inv_sqrt_d,
                         )?;
                     }
-                    kernels.gqa_merge(
-                        stream,
-                        self.attn_out.ptr,
-                        self.attn_part.ptr,
-                        self.cfg.n_q_heads,
-                        self.cfg.n_kv_heads,
-                        self.cfg.head_dim,
-                        splits,
-                    )?;
                 } else {
                     // gqa_attention_f16 smem is sized for head_dim <= 256; larger
                     // head_dim would silently corrupt shared-memory accumulators.
@@ -3620,7 +3858,7 @@ impl<'a> TransformerEngine<'a> {
             }
 
             // 7. FFN RMSNorm (fused into the wgu GEMV when eligible)
-            let fuse_fn = fuse_rms
+            let fuse_fn = (fuse_rms || persist_rms)
                 && layer.moe.is_none()
                 && layer.w_router.is_none()
                 && layer.wgu.is_some();
@@ -3882,17 +4120,31 @@ impl<'a> TransformerEngine<'a> {
                     }
                 } else if let Some(ref w) = layer.wgu {
                     if fuse_fn {
-                        kernels.gemv_q4_fwb_mrp_rmsnorm(
-                            stream,
-                            self.gate.ptr,
-                            w.ptr,
-                            self.x.ptr,
-                            layer.ffn_norm_w.ptr,
-                            2 * inter,
-                            h,
-                            0,
-                            self.cfg.rms_eps,
-                        )?;
+                        if persist_rms {
+                            kernels.gemv_q4_fwb_mrp_d1_persist(
+                                stream,
+                                self.gate.ptr,
+                                w.ptr,
+                                self.x.ptr,
+                                layer.ffn_norm_w.ptr,
+                                2 * inter,
+                                h,
+                                0,
+                                self.cfg.rms_eps,
+                            )?;
+                        } else {
+                            kernels.gemv_q4_fwb_mrp_rmsnorm(
+                                stream,
+                                self.gate.ptr,
+                                w.ptr,
+                                self.x.ptr,
+                                layer.ffn_norm_w.ptr,
+                                2 * inter,
+                                h,
+                                0,
+                                self.cfg.rms_eps,
+                            )?;
+                        }
                     } else {
                         gemv(self.gate.ptr, w.ptr, self.xb.ptr, 2 * inter, h)?;
                     }

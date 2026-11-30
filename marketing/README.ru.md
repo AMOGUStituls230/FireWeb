@@ -1,16 +1,18 @@
 # FireWeb — Локальный ИИ. Чистая скорость. Ноль облака.
 
-![FireWeb hero](assets/hero.gif)
+[![FireWeb Demo](promo.gif)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_ru.mp4)
+
+> **Видео со звуком и озвучкой:** 🇷🇺 [Русский](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_ru.mp4) · 🇺🇸 [English](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_en.mp4) · 🇨🇳 [中文](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_zh.mp4)
 
 FireWeb — это **кузнечно-написанный CUDA-движок** для локальных LLM. Без облака. Без подписок. Твой GPU, твоя модель, твоя скорость.
 
-## Цифры (RTX 3050 8GB, Q4_K_M, ctx=4096, реальные чат-промпты)
+## Цифры (RTX 3050 8GB, Q4_K_M, ctx=4096, FP16 KV, реальный чат)
 
 ![Скорость декодирования](assets/speed.png)
 
 | Модель | FireWeb | Ollama | llama.cpp | vs Ollama |
 |---|---|---|---|---|
-| **Qwen3-4B** | **74.5 ток/с** | 63.0 | 65.5 | **+18%** |
+| **Qwen3-4B** | **82.3 ток/с** | 63.0 | 65.5 | **+31%** |
 | **Ling-3.0-tiny (MoE)** | **214.2 ток/с** | 123.4 | 139.0 | **+74%** |
 
 ![Потребление VRAM](assets/vram.png)

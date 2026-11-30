@@ -65,6 +65,10 @@ pub struct CudaApi {
     cuModuleUnload: unsafe extern "system" fn(CUmodule) -> CUresult,
     cuModuleGetFunction:
         unsafe extern "system" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
+    cuFuncGetAttribute:
+        unsafe extern "system" fn(*mut c_int, c_int, CUfunction) -> CUresult,
+    cuFuncSetAttribute:
+        unsafe extern "system" fn(CUfunction, c_int, c_int) -> CUresult,
     cuMemAlloc_v2: unsafe extern "system" fn(*mut CUdeviceptr, usize) -> CUresult,
     cuMemFree_v2: unsafe extern "system" fn(CUdeviceptr) -> CUresult,
     cuMemGetInfo_v2: unsafe extern "system" fn(*mut usize, *mut usize) -> CUresult,
@@ -129,6 +133,8 @@ impl CudaApi {
             cuModuleLoadDataEx: load_fn!(dll, "cuModuleLoadDataEx", _),
             cuModuleUnload: load_fn!(dll, "cuModuleUnload", _),
             cuModuleGetFunction: load_fn!(dll, "cuModuleGetFunction", _),
+            cuFuncGetAttribute: load_fn!(dll, "cuFuncGetAttribute", _),
+            cuFuncSetAttribute: load_fn!(dll, "cuFuncSetAttribute", _),
             cuMemAlloc_v2: load_fn!(dll, "cuMemAlloc_v2", _),
             cuMemFree_v2: load_fn!(dll, "cuMemFree_v2", _),
             cuMemGetInfo_v2: load_fn!(dll, "cuMemGetInfo_v2", _),
@@ -390,6 +396,7 @@ impl CudaContext {
     /// The caller must guarantee the underlying host allocation outlives every
     /// use of the returned buffer (in `Runner`, `embd_host_dev` is declared
     /// after `embd_dev`, so the view drops first).
+    #[allow(dead_code)]
     pub fn device_view_uva(&self, dev_ptr: u64, bytes: usize) -> DeviceBuf<'_> {
         DeviceBuf {
             api: &self.api,
@@ -484,6 +491,7 @@ impl<'a> DeviceArena<'a> {
     }
 
     /// `(chunk_count, capacity_bytes, aligned_used_bytes)` for diagnostics.
+    #[allow(dead_code)]
     pub fn stats(&self) -> (usize, usize, usize) {
         let capacity = self.chunks.iter().map(|chunk| chunk.bytes).sum();
         (self.chunks.len(), capacity, self.used_bytes)
@@ -555,6 +563,42 @@ impl<'a> CudaFunction<'a> {
             },
             "cuLaunchKernel",
         )
+    }
+
+    pub fn attr(&self, id: i32) -> Result<i32, String> {
+        let mut val: c_int = 0;
+        check(
+            unsafe { (self.api.cuFuncGetAttribute)(&mut val, id, self.func) },
+            "cuFuncGetAttribute",
+        )?;
+        Ok(val)
+    }
+
+    /// Registers per thread allocated by ptxas (`CU_FUNC_ATTRIBUTE_NUM_REGS = 4`).
+    pub fn num_regs(&self) -> Result<i32, String> {
+        self.attr(4)
+    }
+
+    /// Static shared memory bytes per block (`CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1`).
+    pub fn shared_bytes(&self) -> Result<i32, String> {
+        self.attr(1)
+    }
+
+    /// Max threads per block allowed by register pressure (`CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0`).
+    pub fn max_threads_per_block(&self) -> Result<i32, String> {
+        self.attr(0)
+    }
+
+    pub fn set_attr(&self, id: i32, val: i32) -> Result<(), String> {
+        check(
+            unsafe { (self.api.cuFuncSetAttribute)(self.func, id, val) },
+            "cuFuncSetAttribute",
+        )
+    }
+
+    /// Hint SMEM vs L1 cache carveout percent (`CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9`, 0..100).
+    pub fn set_preferred_smem_carveout(&self, pct: i32) {
+        let _ = self.set_attr(9, pct);
     }
 }
 
@@ -734,6 +778,7 @@ pub struct PinnedDevBuf<'a> {
 }
 
 impl PinnedDevBuf<'_> {
+    #[allow(dead_code)]
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.host_ptr, self.len) }
     }

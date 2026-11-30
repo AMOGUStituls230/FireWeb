@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use cuda::{CudaContext, CudaEvent};
 use model::{Kernels, TransformerConfig, TransformerEngine};
-use ptx::PTX_KERNELS;
 use quant::{
     dequantize_q4_0, dequantize_q4_fwb, dequantize_q8_0, f16_to_f32 as quant_f16_to_f32,
     f32_slice_to_f16_bytes, quantize_q4_0, quantize_q4_fwb, quantize_q8_0, Q4_0_BYTES,
@@ -2258,18 +2257,18 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         let d_w = ctx.upload_bytes(&packed)?;
         let d_x = ctx.upload_f32(&x)?;
         // batched: one quantize + one dp4a_batch GEMM for m tokens
-        let d_qx_b = ctx.alloc_bytes((m as usize * qx_bpt as usize))?;
+        let d_qx_b = ctx.alloc_bytes(m as usize * qx_bpt as usize)?;
         kernels.quantize_q8_1(
             &stream, d_qx_b.ptr, d_x.ptr, cols, m, qx_bpt, (cols * 4) as u64,
         )?;
-        let d_y_b = ctx.alloc_f32((m as usize * rows as usize))?;
+        let d_y_b = ctx.alloc_f32(m as usize * rows as usize)?;
         kernels.gemv_q4_fwb_mrp_dp4a_batch(
             &stream, d_y_b.ptr, d_w.ptr, d_qx_b.ptr, rows, cols, 0, m,
             (rows * 4) as u64, qx_bpt, 0,
         )?;
         // reference: per-token quantize + dp4a
         let d_qx1 = ctx.alloc_bytes(qx_bpt as usize)?;
-        let mut y_ref = vec![0.0f32; (m as usize * rows as usize)];
+        let mut y_ref = vec![0.0f32; m as usize * rows as usize];
         for t in 0..m as usize {
             let xt = d_x.ptr + (t * cols as usize * 4) as u64;
             kernels.quantize_q8_1(&stream, d_qx1.ptr, xt, cols, 1, 0, 0)?;
@@ -2281,7 +2280,7 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
             y_ref[t * rows as usize..(t + 1) * rows as usize].copy_from_slice(&row);
         }
         stream.sync()?;
-        let y_b = d_y_b.download_f32((m as usize * rows as usize))?;
+        let y_b = d_y_b.download_f32(m as usize * rows as usize)?;
         let err = max_abs_err(&y_ref, &y_b);
         assert!(err == 0.0, "dp4a_batch vs per-token dp4a not bit-exact: err={err}");
         println!("  [PASS] gemv_dp4a_batch     m={m} max_abs_err = {err:.2e} (bit-exact)");
@@ -2585,11 +2584,28 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     println!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
     let runner = run::load_model(&ctx, &model_path, max_seq, threads)?;
+    let prof = std::env::var_os("FIREWEB_PROFILE").is_some();
+    if prof {
+        if let Ok((free, total)) = ctx.mem_info() {
+            println!("PROFILE vram_after_load: {:.1} MiB used / {:.1} MiB total (embd_dev={}, embd_host={})",
+                (total - free) as f64 / (1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0),
+                runner.embd_dev.as_ref().map_or(0, |b| b.bytes / (1024 * 1024)),
+                runner.embd_host_dev.as_ref().map_or(0, |b| b.len / (1024 * 1024)));
+        }
+    }
 
     println!("Prompt ids: {:?}", ids);
     let t0 = Instant::now();
     let out = run::generate(&ctx, &kernels, &runner, &ids, tokens, rep_penalty, no_repeat_ngram)?;
     let dt = t0.elapsed().as_secs_f64();
+    if prof {
+        if let Ok((free, total)) = ctx.mem_info() {
+            println!("PROFILE vram_after_gen: {:.1} MiB used / {:.1} MiB total",
+                (total - free) as f64 / (1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0));
+        }
+    }
     println!("Generated {} tokens in {:.2}s -> {:.2} tok/s", out.len(), dt, out.len() as f64 / dt);
     println!("ids: {:?}", out);
     Ok(())
@@ -2687,20 +2703,21 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
         let mut parts = line.splitn(5, ' ');
         let cmd = parts.next().unwrap_or("");
-        match cmd {
+        let stream_toks = match cmd {
             "QUIT" | "EXIT" => return Ok(()),
             "PING" => {
                 writeln!(out, "PONG").ok();
                 out.flush().ok();
                 continue;
             }
-            "REQ" => {}
+            "REQ" => false,
+            "SREQ" => true,
             other => {
                 writeln!(out, "ERR unknown command '{other}'").ok();
                 out.flush().ok();
                 continue;
             }
-        }
+        };
         // REQ <max_new> <rep_penalty> <ngram> <comma-ids>
         let max_new_s = parts.next().unwrap_or("");
         let rep_s = parts.next().unwrap_or("");
@@ -2750,7 +2767,34 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 } else {
                     0
                 };
-                match run::generate_prefixed(&ctx, &kernels, &runner, &ids, skip, max_new, rep_penalty, ngram) {
+                let gen_res = if stream_toks {
+                    let mut stream_err = false;
+                    let r = run::generate_prefixed_stream(
+                        &ctx,
+                        &kernels,
+                        &runner,
+                        &ids,
+                        skip,
+                        max_new,
+                        rep_penalty,
+                        ngram,
+                        |tid| {
+                            if !stream_err {
+                                if writeln!(out, "TOK {tid}").and_then(|_| out.flush()).is_err() {
+                                    stream_err = true;
+                                }
+                            }
+                        },
+                    );
+                    if stream_err {
+                        eprintln!("serve: client stream write failed");
+                        return Ok(());
+                    }
+                    r
+                } else {
+                    run::generate_prefixed(&ctx, &kernels, &runner, &ids, skip, max_new, rep_penalty, ngram)
+                };
+                match gen_res {
                     Ok((r#gen, kv_len, decode_s)) => {
                         // KV now holds `ids` fully plus the leading generated
                         // tokens that were embedded before the loop ended.
@@ -2911,6 +2955,439 @@ fn repro_gqa_q8(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn profile_qwen() -> Result<(), String> {
+    let ctx = CudaContext::new(0)?;
+    let module = ctx.load_ptx(&ptx::all_ptx())?;
+    let kernels = Kernels::from_module(&module)?;
+    let stream = ctx.create_stream()?;
+    let ev0 = ctx.create_event()?;
+    let ev1 = ctx.create_event()?;
+
+    let h = 2560u32;
+    let q_dim = 4096u32;
+    let kv_dim = 1024u32;
+    let qkv_rows = q_dim + 2 * kv_dim; // 6144
+    let inter = 9728u32;
+    let vocab = 151936u32;
+
+    // Allocate distinct buffers larger than L2 (2MB)
+    let w_qkv = ctx.alloc_bytes(TransformerConfig::q4_matrix_bytes(qkv_rows, h))?;
+    let w_o = ctx.alloc_bytes(TransformerConfig::q4_matrix_bytes(h, q_dim))?;
+    let w_gu = ctx.alloc_bytes(TransformerConfig::q4_matrix_bytes(2 * inter, h))?;
+    let w_down = ctx.alloc_bytes(TransformerConfig::q4_matrix_bytes(h, inter))?;
+    let w_lm = ctx.alloc_bytes(TransformerConfig::q4_matrix_bytes(vocab, h))?;
+
+    let d_x = ctx.alloc_f32(h as usize)?;
+    let d_xb = ctx.alloc_f32(h as usize)?;
+    let d_wn = ctx.alloc_f32(h as usize)?;
+    let d_qkv = ctx.alloc_f32(qkv_rows as usize)?;
+    let d_attn = ctx.alloc_f32(q_dim as usize)?;
+    let d_gu = ctx.alloc_f32((2 * inter) as usize)?;
+    let d_swi = ctx.alloc_f32(inter as usize)?;
+    let d_logits = ctx.alloc_f32(vocab as usize)?;
+    w_qkv.zero()?; w_o.zero()?; w_gu.zero()?; w_down.zero()?; w_lm.zero()?;
+    d_x.zero()?; d_xb.zero()?; d_wn.zero()?; d_qkv.zero()?; d_attn.zero()?; d_gu.zero()?; d_swi.zero()?; d_logits.zero()?;
+
+    let measure_graph = |label: &str, bytes_moved: usize, mult: f64, f: &dyn Fn() -> Result<(), String>| -> Result<f64, String> {
+        let iters = 50;
+        stream.begin_capture()?;
+        for _ in 0..iters {
+            f()?;
+        }
+        let g = stream.end_capture()?;
+        for _ in 0..4 { g.launch(&stream)?; }
+        stream.sync()?;
+        let mut best_ms = f64::INFINITY;
+        for _ in 0..6 {
+            stream.record(&ev0)?;
+            g.launch(&stream)?;
+            stream.record(&ev1)?;
+            ev1.sync()?;
+            let ms = CudaEvent::elapsed_ms(&ev0, &ev1)? as f64 / iters as f64;
+            if ms < best_ms { best_ms = ms; }
+        }
+        let gbps = (bytes_moved as f64) / (best_ms * 1e-3) / 1e9;
+        println!("  {:<32} {:7.4} ms  | {:6.2} GB/s | x{:.0} = {:7.3} ms/tok", label, best_ms, gbps, mult, best_ms * mult);
+        Ok(best_ms * mult)
+    };
+
+    let f_mrp = module.get_fn("quant_gemv_q4_fwb_mrp")?;
+    let f_mrp_d1 = module.get_fn("quant_gemv_q4_fwb_mrp_d1")?;
+    let f_gqa1 = module.get_fn("gqa_attn_gqa_f16")?;
+    let f_gqa2 = module.get_fn("gqa_attn_gqa_merged_f16")?;
+    println!("Kernel resources (sm_86):");
+    println!("  quant_gemv_q4_fwb_mrp     : {} regs, {} B smem, max_threads={}", f_mrp.num_regs()?, f_mrp.shared_bytes()?, f_mrp.max_threads_per_block()?);
+    println!("  quant_gemv_q4_fwb_mrp_d1  : {} regs, {} B smem, max_threads={}", f_mrp_d1.num_regs()?, f_mrp_d1.shared_bytes()?, f_mrp_d1.max_threads_per_block()?);
+    println!("  gqa_attn_gqa_f16          : {} regs, {} B smem, max_threads={}", f_gqa1.num_regs()?, f_gqa1.shared_bytes()?, f_gqa1.max_threads_per_block()?);
+    println!("  gqa_attn_gqa_merged_f16   : {} regs, {} B smem, max_threads={}", f_gqa2.num_regs()?, f_gqa2.shared_bytes()?, f_gqa2.max_threads_per_block()?);
+
+    let launch_gemv = |f: &cuda::CudaFunction<'_>, blk: u32, y: u64, w: u64, x: u64, mut rows: u32, cols: u32, res: u64| -> Result<(), String> {
+        let mut n_super = cols / 256;
+        let mut py = y;
+        let mut pw = w;
+        let mut px = x;
+        let mut pres = res;
+        let warps = blk / 32;
+        let rows_per_blk = warps * 4;
+        let mut params = [
+            &mut py as *mut u64 as *mut std::ffi::c_void,
+            &mut pw as *mut u64 as *mut std::ffi::c_void,
+            &mut px as *mut u64 as *mut std::ffi::c_void,
+            &mut rows as *mut u32 as *mut std::ffi::c_void,
+            &mut n_super as *mut u32 as *mut std::ffi::c_void,
+            &mut pres as *mut u64 as *mut std::ffi::c_void,
+        ];
+        unsafe { f.launch((rows.div_ceil(rows_per_blk), 1, 1), (blk, 1, 1), 0, stream.stream, &mut params) }
+    };
+
+    println!("=== Qwen3-4B Kernel Breakdown (CUDA-Graph averaged, all >2MB L2) ===");
+
+    // 1. RMSNorm + wqkv
+    let bytes_qkv = TransformerConfig::q4_matrix_bytes(qkv_rows, h);
+    let t_rn = measure_graph("rmsnorm(2560)", h as usize * 8, 73.0, &|| {
+        kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)
+    })?;
+    let t_qkv_plain = measure_graph("mrp wqkv(6144x2560)", bytes_qkv, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp(&stream, d_qkv.ptr, w_qkv.ptr, d_xb.ptr, qkv_rows, h, 0)
+    })?;
+    let t_qkv_fused = measure_graph("rmsnorm+mrp wqkv(6144x2560)", bytes_qkv, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp_rmsnorm(&stream, d_qkv.ptr, w_qkv.ptr, d_x.ptr, d_wn.ptr, qkv_rows, h, 0, 1e-6)
+    })?;
+
+    // 2. wo
+    let bytes_o = TransformerConfig::q4_matrix_bytes(h, q_dim);
+    let t_o = measure_graph("mrp wo(2560x4096)", bytes_o, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp(&stream, d_x.ptr, w_o.ptr, d_attn.ptr, h, q_dim, d_x.ptr)
+    })?;
+
+    // 3. wgu
+    let bytes_gu = TransformerConfig::q4_matrix_bytes(2 * inter, h);
+    let t_gu_plain = measure_graph("mrp wgu(19456x2560)", bytes_gu, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp(&stream, d_gu.ptr, w_gu.ptr, d_xb.ptr, 2 * inter, h, 0)
+    })?;
+    let t_gu_fused = measure_graph("rmsnorm+mrp wgu(19456x2560)", bytes_gu, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp_rmsnorm(&stream, d_gu.ptr, w_gu.ptr, d_x.ptr, d_wn.ptr, 2 * inter, h, 0, 1e-6)
+    })?;
+
+    // 4. swiglu + wdown
+    let bytes_down = TransformerConfig::q4_matrix_bytes(h, inter);
+    let t_swi = measure_graph("swiglu(9728)", inter as usize * 12, 36.0, &|| {
+        kernels.swiglu(&stream, d_swi.ptr, d_gu.ptr, d_gu.ptr + inter as u64 * 4, inter)
+    })?;
+    let t_down_plain = measure_graph("mrp wdown(2560x9728)", bytes_down, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp(&stream, d_x.ptr, w_down.ptr, d_swi.ptr, h, inter, d_x.ptr)
+    })?;
+    let t_down_fused = measure_graph("swiglu+mrp wdown(2560x9728)", bytes_down, 36.0, &|| {
+        kernels.gemv_q4_fwb_mrp_swiglu(&stream, d_x.ptr, w_down.ptr, d_gu.ptr, d_gu.ptr + inter as u64 * 4, h, inter, d_x.ptr)
+    })?;
+
+    // 5. lm_head + argmax
+    let bytes_lm = TransformerConfig::q4_matrix_bytes(vocab, h);
+    let t_lm = measure_graph("mrp lm_head(151936x2560)", bytes_lm, 1.0, &|| {
+        kernels.gemv_q4_fwb_mrp(&stream, d_logits.ptr, w_lm.ptr, d_xb.ptr, vocab, h, 0)
+    })?;
+
+    let d_counts = ctx.alloc_bytes(vocab as usize * 4)?;
+    let d_ban = ctx.alloc_bytes(20)?;
+    d_ban.zero()?;
+    let d_tok = ctx.alloc_bytes(8)?;
+    let t_am = measure_graph("argmax(151936)", vocab as usize * 4, 1.0, &|| {
+        d_tok.zero_async(&stream)?;
+        kernels.argmax(&stream, d_tok.ptr, d_logits.ptr, d_counts.ptr, d_ban.ptr, vocab, 1.0)
+    })?;
+
+    // 6. qk_rope_kv_f16 + gqa_attn_gqa_f16 + gqa_merge_f32 at various seq_len and splits
+    let max_seq = 4096u32;
+    let d_kc = ctx.alloc_bytes(8 * max_seq as usize * 128 * 2)?;
+    let d_vc = ctx.alloc_bytes(8 * max_seq as usize * 128 * 2)?;
+    let d_qw = ctx.alloc_f32(128)?;
+    let d_kw = ctx.alloc_f32(128)?;
+    let d_part = ctx.alloc_f32(16 * 32 * 130)?;
+    let d_iop = ctx.upload_bytes(&(1024u64 | (1024u64 << 32)).to_le_bytes())?;
+
+    let t_rope = measure_graph("qk_rope_kv_f16", 40 * 128 * 4, 36.0, &|| {
+        kernels.qk_rope_kv(&stream, d_qkv.ptr, d_qkv.ptr + 4096 * 4, d_qkv.ptr + 5120 * 4, d_qw.ptr, d_kw.ptr, d_kc.ptr, d_vc.ptr, d_iop.ptr, 32, 8, 128, max_seq, 1e6, 1e-6)
+    })?;
+
+    for &seq in &[128u32, 512, 1024, 2048] {
+        let iop_b = ((seq - 1) as u64 | ((seq as u64) << 32)).to_le_bytes();
+        let d_iop_s = ctx.upload_bytes(&iop_b)?;
+        for &sp in &[4u32, 8, 16] {
+            let kv_bytes = 2 * 8 * seq as usize * 128 * 2;
+            let lbl = format!("gqa_f16 seq={seq} sp={sp}");
+            let _ = measure_graph(&lbl, kv_bytes, 36.0, &|| {
+                kernels.gqa_attn_group(&stream, d_qkv.ptr, d_kc.ptr, d_vc.ptr, d_part.ptr, 32, 8, 128, max_seq, d_iop_s.ptr, sp, 1.0 / 128.0f32.sqrt())?;
+                kernels.gqa_merge(&stream, d_attn.ptr, d_part.ptr, 32, 8, 128, sp)
+            })?;
+            let lbl_a = format!("  only_attn seq={seq} sp={sp}");
+            let _ = measure_graph(&lbl_a, kv_bytes, 36.0, &|| {
+                kernels.gqa_attn_group(&stream, d_qkv.ptr, d_kc.ptr, d_vc.ptr, d_part.ptr, 32, 8, 128, max_seq, d_iop_s.ptr, sp, 1.0 / 128.0f32.sqrt())
+            })?;
+            let lbl_m = format!("  only_merge seq={seq} sp={sp}");
+            let _ = measure_graph(&lbl_m, 32 * sp as usize * 130 * 4, 36.0, &|| {
+                kernels.gqa_merge(&stream, d_attn.ptr, d_part.ptr, 32, 8, 128, sp)
+            })?;
+        }
+    }
+
+    let sum_fused = t_qkv_fused + t_o + t_gu_fused + t_down_fused + t_lm + (t_rn / 73.0) + t_am + t_rope;
+    let sum_unfused = t_rn + t_qkv_plain + t_o + t_gu_plain + t_swi + t_down_plain + t_lm + t_am + t_rope;
+    println!("  Total (excl. attn): fused_rmsnorm+swiglu = {:.3} ms/tok | unfused = {:.3} ms/tok", sum_fused, sum_unfused);
+
+    println!("\n=== Candidate GEMV Variants (min of 6x50) ===");
+    for &(name, f, blk) in &[
+        ("mrp_orig b=128", f_mrp, 128u32),
+        ("mrp_d1   b=128", f_mrp_d1, 128),
+        ("mrp_d1   b=64 ", f_mrp_d1, 64),
+        ("mrp_d1   b=256", f_mrp_d1, 256),
+    ] {
+        let a = measure_graph(&format!("{name} wqkv"), bytes_qkv, 36.0, &|| launch_gemv(&f, blk, d_qkv.ptr, w_qkv.ptr, d_xb.ptr, qkv_rows, h, 0))?;
+        let b = measure_graph(&format!("{name} wo  "), bytes_o, 36.0, &|| launch_gemv(&f, blk, d_x.ptr, w_o.ptr, d_attn.ptr, h, q_dim, d_x.ptr))?;
+        let c = measure_graph(&format!("{name} wgu "), bytes_gu, 36.0, &|| launch_gemv(&f, blk, d_gu.ptr, w_gu.ptr, d_xb.ptr, 2 * inter, h, 0))?;
+        let d = measure_graph(&format!("{name} down"), bytes_down, 36.0, &|| launch_gemv(&f, blk, d_x.ptr, w_down.ptr, d_swi.ptr, h, inter, d_x.ptr))?;
+        let e = measure_graph(&format!("{name} lm  "), bytes_lm, 1.0, &|| launch_gemv(&f, blk, d_logits.ptr, w_lm.ptr, d_xb.ptr, vocab, h, 0))?;
+        println!("  ==> {name} weights+res total = {:.3} ms/tok", a + b + c + d + e);
+    }
+
+    // Verify & benchmark gqa_attn_gqa_merged_f16
+    let d_cnt = ctx.alloc_bytes(8 * 4)?;
+    d_cnt.zero()?;
+    let launch_gqa_merged = |out: u64, d_iop_ptr: u64, mut sp: u32| -> Result<(), String> {
+        let mut pout = out;
+        let mut pq = d_qkv.ptr;
+        let mut pkc = d_kc.ptr;
+        let mut pvc = d_vc.ptr;
+        let mut ppart = d_part.ptr;
+        let mut pcnt = d_cnt.ptr;
+        let mut nq = 32u32;
+        let mut nkv = 8u32;
+        let mut hd = 128u32;
+        let mut ms = max_seq;
+        let mut piop = d_iop_ptr;
+        let mut inv = 1.0 / 128.0f32.sqrt();
+        let mut params = [
+            &mut pout as *mut u64 as *mut std::ffi::c_void,
+            &mut pq as *mut u64 as *mut std::ffi::c_void,
+            &mut pkc as *mut u64 as *mut std::ffi::c_void,
+            &mut pvc as *mut u64 as *mut std::ffi::c_void,
+            &mut ppart as *mut u64 as *mut std::ffi::c_void,
+            &mut pcnt as *mut u64 as *mut std::ffi::c_void,
+            &mut nq as *mut u32 as *mut std::ffi::c_void,
+            &mut nkv as *mut u32 as *mut std::ffi::c_void,
+            &mut hd as *mut u32 as *mut std::ffi::c_void,
+            &mut ms as *mut u32 as *mut std::ffi::c_void,
+            &mut piop as *mut u64 as *mut std::ffi::c_void,
+            &mut sp as *mut u32 as *mut std::ffi::c_void,
+            &mut inv as *mut f32 as *mut std::ffi::c_void,
+        ];
+        unsafe { f_gqa2.launch((nkv, sp, 1), (256, 1, 1), 0, stream.stream, &mut params) }
+    };
+
+    // Numerical parity check for mrp_d1 and gqa_attn_gqa_merged_f16
+    {
+        let mut h_w = vec![0u8; bytes_o];
+        for (i, b) in h_w.iter_mut().enumerate() { *b = ((i * 131 + 17) & 0xff) as u8; }
+        let h_x: Vec<f32> = (0..q_dim as usize).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let h_res: Vec<f32> = (0..h as usize).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+        let tw = ctx.upload_bytes(&h_w)?;
+        let tx = ctx.upload_f32(&h_x)?;
+        let tr = ctx.upload_f32(&h_res)?;
+        let ty0 = ctx.alloc_f32(h as usize)?;
+        let ty2 = ctx.alloc_f32(h as usize)?;
+        launch_gemv(&f_mrp, 128, ty0.ptr, tw.ptr, tx.ptr, h, q_dim, tr.ptr)?;
+        launch_gemv(&f_mrp_d1, 64, ty2.ptr, tw.ptr, tx.ptr, h, q_dim, tr.ptr)?;
+        stream.sync()?;
+        let r0 = ty0.download_f32(h as usize)?;
+        let r2 = ty2.download_f32(h as usize)?;
+        let e2 = r0.iter().zip(&r2).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+        println!("Parity check GEMV: d1 max_diff={:.2e}", e2);
+
+        let q_test: Vec<f32> = (0..q_dim as usize).map(|i| ((i % 23) as f32 - 11.0) * 0.07).collect();
+        let k_test: Vec<u16> = (0..8 * 1024 * 128).map(|i| if (i % 7) < 3 { 0x3800 } else { 0xB800 }).collect();
+        let v_test: Vec<u16> = (0..8 * 1024 * 128).map(|i| if (i % 5) < 2 { 0x3C00 } else { 0xBC00 }).collect();
+        let k_bytes: Vec<u8> = k_test.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let v_bytes: Vec<u8> = v_test.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let dqt = ctx.upload_f32(&q_test)?;
+        let dkt = ctx.upload_bytes(&k_bytes)?;
+        let dvt = ctx.upload_bytes(&v_bytes)?;
+        let h_iop_1024 = (1023u64 | (1024u64 << 32)).to_le_bytes();
+        let diop_t = ctx.upload_bytes(&h_iop_1024)?;
+        let ao0 = ctx.alloc_f32(q_dim as usize)?;
+        let ao1 = ctx.alloc_f32(q_dim as usize)?;
+        for &sp in &[1u32, 4, 8, 16] {
+            kernels.gqa_attn_group(&stream, dqt.ptr, dkt.ptr, dvt.ptr, d_part.ptr, 32, 8, 128, 1024, diop_t.ptr, sp, 1.0 / 128.0f32.sqrt())?;
+            kernels.gqa_merge(&stream, ao0.ptr, d_part.ptr, 32, 8, 128, sp)?;
+            let mut pout = ao1.ptr;
+            let mut pq = dqt.ptr;
+            let mut pkc = dkt.ptr;
+            let mut pvc = dvt.ptr;
+            let mut ppart = d_part.ptr;
+            let mut pcnt = d_cnt.ptr;
+            let mut nq = 32u32; let mut nkv = 8u32; let mut hd = 128u32; let mut ms = 1024u32;
+            let mut piop = diop_t.ptr; let mut s_sp = sp; let mut inv = 1.0 / 128.0f32.sqrt();
+            let mut params = [
+                &mut pout as *mut u64 as *mut std::ffi::c_void,
+                &mut pq as *mut u64 as *mut std::ffi::c_void,
+                &mut pkc as *mut u64 as *mut std::ffi::c_void,
+                &mut pvc as *mut u64 as *mut std::ffi::c_void,
+                &mut ppart as *mut u64 as *mut std::ffi::c_void,
+                &mut pcnt as *mut u64 as *mut std::ffi::c_void,
+                &mut nq as *mut u32 as *mut std::ffi::c_void,
+                &mut nkv as *mut u32 as *mut std::ffi::c_void,
+                &mut hd as *mut u32 as *mut std::ffi::c_void,
+                &mut ms as *mut u32 as *mut std::ffi::c_void,
+                &mut piop as *mut u64 as *mut std::ffi::c_void,
+                &mut s_sp as *mut u32 as *mut std::ffi::c_void,
+                &mut inv as *mut f32 as *mut std::ffi::c_void,
+            ];
+            unsafe { f_gqa2.launch((nkv, sp, 1), (256, 1, 1), 0, stream.stream, &mut params)?; }
+            stream.sync()?;
+            let a0 = ao0.download_f32(q_dim as usize)?;
+            let a1 = ao1.download_f32(q_dim as usize)?;
+            let ea = a0.iter().zip(&a1).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+            println!("Parity check GQA merged (sp={sp}): max_diff={ea:.2e}");
+        }
+    }
+
+    println!("\n=== Candidate GQA Merged Speed (min of 6x50) ===");
+    for &seq in &[128u32, 512, 1024, 2048] {
+        let iop_b = ((seq - 1) as u64 | ((seq as u64) << 32)).to_le_bytes();
+        let d_iop_s = ctx.upload_bytes(&iop_b)?;
+        for &sp in &[1u32, 4, 8, 16] {
+            let kv_bytes = 2 * 8 * seq as usize * 128 * 2;
+            let _ = measure_graph(&format!("gqa_merged seq={seq} sp={sp}"), kv_bytes, 36.0, &|| {
+                launch_gqa_merged(d_attn.ptr, d_iop_s.ptr, sp)
+            })?;
+        }
+    }
+
+    println!("\n=== Candidate Persistent SMEM + RMSNorm GEMV (grid=80, block=256) ===");
+    let f_persist = module.get_fn("rmsnorm_gemv_q4_fwb_mrp_d1_persist")?;
+    println!("  rmsnorm_gemv_d1_persist   : {} regs, max_threads={}", f_persist.num_regs()?, f_persist.max_threads_per_block()?);
+    let launch_persist = |grid: u32, blk: u32, y: u64, w: u64, x: u64, wn: u64, mut rows: u32, cols: u32, res: u64| -> Result<(), String> {
+        let mut n_super = cols / 256;
+        let mut py = y; let mut pw = w; let mut px = x; let mut pwn = wn; let mut pres = res;
+        let mut eps = 1e-6f32;
+        let mut params = [
+            &mut py as *mut u64 as *mut std::ffi::c_void,
+            &mut pw as *mut u64 as *mut std::ffi::c_void,
+            &mut px as *mut u64 as *mut std::ffi::c_void,
+            &mut pwn as *mut u64 as *mut std::ffi::c_void,
+            &mut rows as *mut u32 as *mut std::ffi::c_void,
+            &mut n_super as *mut u32 as *mut std::ffi::c_void,
+            &mut pres as *mut u64 as *mut std::ffi::c_void,
+            &mut eps as *mut f32 as *mut std::ffi::c_void,
+        ];
+        unsafe { f_persist.launch((grid, 1, 1), (blk, 1, 1), 0, stream.stream, &mut params) }
+    };
+    {
+        let ty_ref = ctx.alloc_f32(qkv_rows as usize)?;
+        let ty_per = ctx.alloc_f32(qkv_rows as usize)?;
+        kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+        launch_gemv(&f_mrp, 128, ty_ref.ptr, w_qkv.ptr, d_xb.ptr, qkv_rows, h, 0)?;
+        launch_persist(80, 256, ty_per.ptr, w_qkv.ptr, d_x.ptr, d_wn.ptr, qkv_rows, h, 0)?;
+        stream.sync()?;
+        let r0 = ty_ref.download_f32(qkv_rows as usize)?;
+        let r1 = ty_per.download_f32(qkv_rows as usize)?;
+        let diff = r0.iter().zip(&r1).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+        println!("  Parity check rmsnorm+persist: max_diff={diff:.2e}");
+    }
+    let _ = measure_graph("persist rn+wqkv (80x256)", bytes_qkv, 36.0, &|| launch_persist(80, 256, d_qkv.ptr, w_qkv.ptr, d_x.ptr, d_wn.ptr, qkv_rows, h, 0))?;
+    let _ = measure_graph("persist rn+wgu  (80x256)", bytes_gu, 36.0, &|| launch_persist(80, 256, d_gu.ptr, w_gu.ptr, d_x.ptr, d_wn.ptr, 2 * inter, h, 0))?;
+    let _ = measure_graph("persist rn+lm   (80x256)", bytes_lm, 1.0, &|| launch_persist(80, 256, d_logits.ptr, w_lm.ptr, d_x.ptr, d_wn.ptr, vocab, h, 0))?;
+    let _ = measure_graph("persist lm_only (80x256)", bytes_lm, 1.0, &|| launch_persist(80, 256, d_logits.ptr, w_lm.ptr, d_xb.ptr, 0, vocab, h, 0))?;
+    let _ = measure_graph("persist rn+wgu  (160x128)", bytes_gu, 36.0, &|| launch_persist(160, 128, d_gu.ptr, w_gu.ptr, d_x.ptr, d_wn.ptr, 2 * inter, h, 0))?;
+    let _ = measure_graph("persist rn+lm   (160x128)", bytes_lm, 1.0, &|| launch_persist(160, 128, d_logits.ptr, w_lm.ptr, d_x.ptr, d_wn.ptr, vocab, h, 0))?;
+
+    println!("\n=== Candidate 8w GQA Merged (carveout=100) + GEMV b=32 (min of 6x50) ===");
+    f_gqa2.set_preferred_smem_carveout(100);
+    for &seq in &[128u32, 512, 1024, 2048] {
+        let iop_b = ((seq - 1) as u64 | ((seq as u64) << 32)).to_le_bytes();
+        let d_iop_s = ctx.upload_bytes(&iop_b)?;
+        for &sp in &[4u32, 5, 6, 8, 10, 12] {
+            let kv_bytes = 2 * 8 * seq as usize * 128 * 2;
+            let _ = measure_graph(&format!("gqa_8w_c100 seq={seq} sp={sp}"), kv_bytes, 36.0, &|| {
+                launch_gqa_merged(d_attn.ptr, d_iop_s.ptr, sp)
+            })?;
+        }
+    }
+    let _ = measure_graph("mrp_d1 b=32 wqkv", bytes_qkv, 36.0, &|| launch_gemv(&f_mrp_d1, 32, d_qkv.ptr, w_qkv.ptr, d_xb.ptr, qkv_rows, h, 0))?;
+    let _ = measure_graph("mrp_d1 b=32 wo", bytes_o, 36.0, &|| launch_gemv(&f_mrp_d1, 32, d_x.ptr, w_o.ptr, d_attn.ptr, h, q_dim, d_x.ptr))?;
+    let _ = measure_graph("mrp_d1 b=32 wgu", bytes_gu, 36.0, &|| launch_gemv(&f_mrp_d1, 32, d_gu.ptr, w_gu.ptr, d_xb.ptr, 2 * inter, h, 0))?;
+    let _ = measure_graph("mrp_d1 b=32 down", bytes_down, 36.0, &|| launch_gemv(&f_mrp_d1, 32, d_x.ptr, w_down.ptr, d_swi.ptr, h, inter, d_x.ptr))?;
+    let _ = measure_graph("mrp_d1 b=32 lm", bytes_lm, 1.0, &|| launch_gemv(&f_mrp_d1, 32, d_logits.ptr, w_lm.ptr, d_xb.ptr, vocab, h, 0))?;
+
+    // Full 36-layer chained 1-token graph test (seq=1024, realistic inter-kernel barriers!)
+    println!("\n=== Full 36-Layer Chained Token Graph (seq=1024, min of 6x20) ===");
+    let iop_1024 = ctx.upload_bytes(&(1023u64 | (1024u64 << 32)).to_le_bytes())?;
+    let measure_chain = |label: &str, f: &dyn Fn() -> Result<(), String>| -> Result<(), String> {
+        let iters = 20;
+        stream.begin_capture()?;
+        for _ in 0..iters { f()?; }
+        let g = stream.end_capture()?;
+        for _ in 0..3 { g.launch(&stream)?; }
+        stream.sync()?;
+        let mut best_ms = f64::INFINITY;
+        for _ in 0..6 {
+            stream.record(&ev0)?;
+            g.launch(&stream)?;
+            stream.record(&ev1)?;
+            ev1.sync()?;
+            let ms = CudaEvent::elapsed_ms(&ev0, &ev1)? as f64 / iters as f64;
+            if ms < best_ms { best_ms = ms; }
+        }
+        println!("  {:<32} {:7.3} ms/tok -> {:6.2} tok/s", label, best_ms, 1000.0 / best_ms);
+        Ok(())
+    };
+    measure_chain("chain BASE (orig b=128 sp=4+m)", &|| {
+        for _ in 0..36 {
+            launch_gemv(&f_mrp, 128, d_qkv.ptr, w_qkv.ptr, d_xb.ptr, qkv_rows, h, 0)?;
+            kernels.qk_rope_kv(&stream, d_qkv.ptr, d_qkv.ptr + 4096 * 4, d_qkv.ptr + 5120 * 4, d_qw.ptr, d_kw.ptr, d_kc.ptr, d_vc.ptr, iop_1024.ptr, 32, 8, 128, max_seq, 1e6, 1e-6)?;
+            kernels.gqa_attn_group(&stream, d_qkv.ptr, d_kc.ptr, d_vc.ptr, d_part.ptr, 32, 8, 128, max_seq, iop_1024.ptr, 4, 1.0 / 128.0f32.sqrt())?;
+            kernels.gqa_merge(&stream, d_attn.ptr, d_part.ptr, 32, 8, 128, 4)?;
+            launch_gemv(&f_mrp, 128, d_x.ptr, w_o.ptr, d_attn.ptr, h, q_dim, d_x.ptr)?;
+            kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+            launch_gemv(&f_mrp, 128, d_gu.ptr, w_gu.ptr, d_xb.ptr, 2 * inter, h, 0)?;
+            kernels.swiglu(&stream, d_swi.ptr, d_gu.ptr, d_gu.ptr + inter as u64 * 4, inter)?;
+            launch_gemv(&f_mrp, 128, d_x.ptr, w_down.ptr, d_swi.ptr, h, inter, d_x.ptr)?;
+            kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+        }
+        kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+        launch_gemv(&f_mrp, 128, d_logits.ptr, w_lm.ptr, d_xb.ptr, vocab, h, 0)?;
+        kernels.argmax(&stream, d_tok.ptr, d_logits.ptr, d_counts.ptr, d_ban.ptr, vocab, 1.0)
+    })?;
+    measure_chain("chain d1 b=64 + merged(sp=8)", &|| {
+        for _ in 0..36 {
+            kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+            launch_gemv(&f_mrp_d1, 64, d_qkv.ptr, w_qkv.ptr, d_xb.ptr, qkv_rows, h, 0)?;
+            kernels.qk_rope_kv(&stream, d_qkv.ptr, d_qkv.ptr + 4096 * 4, d_qkv.ptr + 5120 * 4, d_qw.ptr, d_kw.ptr, d_kc.ptr, d_vc.ptr, iop_1024.ptr, 32, 8, 128, max_seq, 1e6, 1e-6)?;
+            launch_gqa_merged(d_attn.ptr, iop_1024.ptr, 8)?;
+            launch_gemv(&f_mrp_d1, 64, d_x.ptr, w_o.ptr, d_attn.ptr, h, q_dim, d_x.ptr)?;
+            kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+            launch_gemv(&f_mrp_d1, 64, d_gu.ptr, w_gu.ptr, d_xb.ptr, 2 * inter, h, 0)?;
+            kernels.swiglu(&stream, d_swi.ptr, d_gu.ptr, d_gu.ptr + inter as u64 * 4, inter)?;
+            launch_gemv(&f_mrp_d1, 64, d_x.ptr, w_down.ptr, d_swi.ptr, h, inter, d_x.ptr)?;
+        }
+        kernels.rmsnorm(&stream, d_xb.ptr, d_x.ptr, d_wn.ptr, h, 1e-6)?;
+        launch_gemv(&f_mrp_d1, 64, d_logits.ptr, w_lm.ptr, d_xb.ptr, vocab, h, 0)?;
+        kernels.argmax(&stream, d_tok.ptr, d_logits.ptr, d_counts.ptr, d_ban.ptr, vocab, 1.0)
+    })?;
+    measure_chain("chain persist(80x256)+d1(64)+m8", &|| {
+        for _ in 0..36 {
+            launch_persist(80, 256, d_qkv.ptr, w_qkv.ptr, d_x.ptr, d_wn.ptr, qkv_rows, h, 0)?;
+            kernels.qk_rope_kv(&stream, d_qkv.ptr, d_qkv.ptr + 4096 * 4, d_qkv.ptr + 5120 * 4, d_qw.ptr, d_kw.ptr, d_kc.ptr, d_vc.ptr, iop_1024.ptr, 32, 8, 128, max_seq, 1e6, 1e-6)?;
+            launch_gqa_merged(d_attn.ptr, iop_1024.ptr, 8)?;
+            launch_gemv(&f_mrp_d1, 64, d_x.ptr, w_o.ptr, d_attn.ptr, h, q_dim, d_x.ptr)?;
+            launch_persist(80, 256, d_gu.ptr, w_gu.ptr, d_x.ptr, d_wn.ptr, 2 * inter, h, 0)?;
+            kernels.swiglu(&stream, d_swi.ptr, d_gu.ptr, d_gu.ptr + inter as u64 * 4, inter)?;
+            launch_gemv(&f_mrp_d1, 64, d_x.ptr, w_down.ptr, d_swi.ptr, h, inter, d_x.ptr)?;
+        }
+        launch_persist(80, 256, d_logits.ptr, w_lm.ptr, d_x.ptr, d_wn.ptr, vocab, h, 0)?;
+        kernels.argmax(&stream, d_tok.ptr, d_logits.ptr, d_counts.ptr, d_ban.ptr, vocab, 1.0)
+    })?;
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|s| s.as_str()) == Some("run") {
@@ -2921,6 +3398,9 @@ fn main() -> Result<(), String> {
     }
     if argv.first().map(|s| s.as_str()) == Some("repro-gqaq8") {
         return repro_gqa_q8(&argv[1..]);
+    }
+    if argv.first().map(|s| s.as_str()) == Some("profile-qwen") {
+        return profile_qwen();
     }
     let ctx = CudaContext::new(0)?;
     println!("=== FireWeb Track 3: kern-rust-cuda (Pure Rust + nvcuda.dll + sm_86 PTX) ===");

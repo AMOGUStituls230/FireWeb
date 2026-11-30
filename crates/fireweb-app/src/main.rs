@@ -26,6 +26,7 @@ use fireweb_app::tools::{
 
 enum Msg {
     Status(String),
+    ChatDelta { sid: String, text: String },
     ChatDone { sid: String, res: Result<(String, Option<f64>), String> },
     AgentLog(String),
     AgentDone,
@@ -48,6 +49,10 @@ enum Job {
         model: PathBuf,
         history: Vec<ChatMsg>,
         max_tokens: u32,
+        rep_penalty: f32,
+        no_repeat_ngram: u32,
+        max_seq: u32,
+        threads: u32,
         ui: Sender<Msg>,
     },
     Agent {
@@ -66,24 +71,60 @@ struct Worker {
     toks: HashMap<String, SharedTokenizer>,
     serve: Option<gen::ServeProcess>,
     serve_seq: u32,
+    serve_threads: u32,
 }
 
 impl Worker {
     /// Generate via persistent `kern serve` process (model stays loaded,
-    /// KV prefix is reused across turns). Respawns if model/ctx changes.
+    /// KV prefix is reused across turns). Respawns if model/ctx/threads change.
     fn generate(&mut self, model: &PathBuf, ids: &[u32], max_tokens: u32) -> Result<gen::GenOutput, String> {
-        let need_seq = std::cmp::max(512, ids.len() as u32 + max_tokens + 64);
+        self.generate_stream(model, ids, max_tokens, 1.0, 0, 4096, 0, |_| {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_stream<F: FnMut(&[u32])>(
+        &mut self,
+        model: &PathBuf,
+        ids: &[u32],
+        max_tokens: u32,
+        rep_penalty: f32,
+        no_repeat_ngram: u32,
+        cfg_seq: u32,
+        threads: u32,
+        mut on_chunk: F,
+    ) -> Result<gen::GenOutput, String> {
+        // Default to >=4096 KV slots so normal multi-turn chats keep the server
+        // alive & reuse prefix KV instead of respawning after 512 tokens.
+        let need_seq = std::cmp::max(cfg_seq.max(512), ids.len() as u32 + max_tokens + 64);
         let need_respawn = match &self.serve {
-            Some(s) => s.model != *model || need_seq > self.serve_seq,
+            Some(s) => {
+                s.model != *model || need_seq > self.serve_seq || threads != self.serve_threads
+            }
             None => true,
         };
         if need_respawn {
             self.serve = None; // Drop kills the old process
-            let s = gen::ServeProcess::spawn(model, need_seq)?;
+            let s = gen::ServeProcess::spawn_with_threads(model, need_seq, threads)?;
             self.serve_seq = need_seq;
+            self.serve_threads = threads;
             self.serve = Some(s);
         }
-        let first = self.serve.as_mut().unwrap().request(ids, max_tokens);
+        let mut acc: Vec<u32> = Vec::with_capacity(max_tokens as usize);
+        let first = {
+            let mut cb = |tid: u32| {
+                acc.push(tid);
+                if acc.len() % 4 == 0 || acc.len() <= 2 {
+                    on_chunk(&acc);
+                }
+            };
+            self.serve.as_mut().unwrap().request_stream_opts(
+                ids,
+                max_tokens,
+                rep_penalty,
+                no_repeat_ngram,
+                &mut cb,
+            )
+        };
         let (gen_ids, tok_per_s) = match first {
             Ok(v) => v,
             Err(e) => {
@@ -92,10 +133,22 @@ impl Worker {
                 }
                 // serve died (crashed) — respawn once and retry
                 self.serve = None;
-                let s = gen::ServeProcess::spawn(model, need_seq)?;
+                let s = gen::ServeProcess::spawn_with_threads(model, need_seq, threads)?;
                 self.serve_seq = need_seq;
+                self.serve_threads = threads;
                 self.serve = Some(s);
-                self.serve.as_mut().unwrap().request(ids, max_tokens).map_err(|e2| format!("{e}; retry: {e2}"))?
+                acc.clear();
+                let mut cb = |tid: u32| {
+                    acc.push(tid);
+                    if acc.len() % 4 == 0 || acc.len() <= 2 {
+                        on_chunk(&acc);
+                    }
+                };
+                self.serve
+                    .as_mut()
+                    .unwrap()
+                    .request_stream_opts(ids, max_tokens, rep_penalty, no_repeat_ngram, &mut cb)
+                    .map_err(|e2| format!("{e}; retry: {e2}"))?
             }
         };
         Ok(gen::GenOutput {
@@ -132,6 +185,7 @@ fn spawn_worker() -> WorkerHandle {
             toks: HashMap::new(),
             serve: None,
             serve_seq: 0,
+            serve_threads: 0,
         };
         while let Ok(job) = rx.recv() {
             match job {
@@ -140,6 +194,10 @@ fn spawn_worker() -> WorkerHandle {
                     model,
                     history,
                     max_tokens,
+                    rep_penalty,
+                    no_repeat_ngram,
+                    max_seq,
+                    threads,
                     ui,
                 } => {
                     let res = (|| -> Result<(String, Option<f64>), String> {
@@ -148,7 +206,25 @@ fn spawn_worker() -> WorkerHandle {
                         if ids.is_empty() {
                             return Err("empty prompt ids".into());
                         }
-                        let out = w.generate(&model, &ids, max_tokens)?;
+                        let sid_c = sid.clone();
+                        let ui_c = ui.clone();
+                        let tok_c = tok.clone();
+                        let out = w.generate_stream(
+                            &model,
+                            &ids,
+                            max_tokens,
+                            rep_penalty,
+                            no_repeat_ngram,
+                            max_seq,
+                            threads,
+                            |acc| {
+                                let text = tok_c.decode(acc, true);
+                                let _ = ui_c.send(Msg::ChatDelta {
+                                    sid: sid_c.clone(),
+                                    text,
+                                });
+                            },
+                        )?;
                         let text = tok.decode(&out.gen_ids, true);
                         Ok((text, out.tok_per_s))
                     })();
@@ -405,6 +481,7 @@ struct App {
     pending_files: Vec<(String, String)>, // (name, content)
     last_tok_s: Option<f64>,
     chat_rename: Option<usize>, // session idx being renamed
+    chat_params_open: bool,
 
     // agent
     agent_task: String,
@@ -446,6 +523,7 @@ struct App {
 
 #[derive(Clone, Copy)]
 struct Theme {
+    #[allow(dead_code)]
     name: &'static str,
     bg: egui::Color32,        // window background
     panel: egui::Color32,     // panels / cards
@@ -615,7 +693,7 @@ fn render_markdown(ui: &mut egui::Ui, text: &str, t: Theme) {
         let code = std::mem::take(buf);
         egui::Frame::NONE
             .fill(t.code_bg)
-            .stroke(egui::Stroke::new(1.0, t.border))
+            .stroke(egui::Stroke::new(1.0_f32, t.border))
             .corner_radius(egui::CornerRadius::same(6))
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
@@ -839,6 +917,7 @@ impl App {
             pending_files: Vec::new(),
             last_tok_s: None,
             chat_rename: None,
+            chat_params_open: false,
             agent_task: String::new(),
             agent_log: "agent idle".into(),
             agent_busy: false,
@@ -875,23 +954,23 @@ impl App {
         v.faint_bg_color = t.sidebar;
         v.override_text_color = Some(t.fg);
         v.hyperlink_color = accent;
-        v.window_stroke = egui::Stroke::new(1.0, t.border);
+        v.window_stroke = egui::Stroke::new(1.0_f32, t.border);
         // widgets
         v.widgets.noninteractive.bg_fill = t.panel;
-        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.fg);
-        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.border);
+        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, t.fg);
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, t.border);
         v.widgets.inactive.bg_fill = t.panel;
-        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.fg);
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.border);
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, t.fg);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, t.border);
         v.widgets.hovered.bg_fill = accent.gamma_multiply(0.28);
-        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, t.fg);
-        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent.gamma_multiply(0.6));
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, t.fg);
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.6));
         v.widgets.active.bg_fill = accent;
-        v.widgets.active.fg_stroke = egui::Stroke::new(1.0, if t.dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
-        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, if t.dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent);
         v.widgets.open.bg_fill = t.sidebar;
         v.selection.bg_fill = accent.gamma_multiply(0.45);
-        v.selection.stroke = egui::Stroke::new(1.0, accent);
+        v.selection.stroke = egui::Stroke::new(1.0_f32, accent);
         // misc surfaces
         v.code_bg_color = t.code_bg;
         v.window_corner_radius = egui::CornerRadius::same(8);
@@ -972,6 +1051,24 @@ impl App {
         while let Ok(msg) = self.ui_rx.try_recv() {
             match msg {
                 Msg::Status(s) => self.status_msg = s,
+                Msg::ChatDelta { sid, text } => {
+                    if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        if let Some(last) = sess
+                            .msgs
+                            .last_mut()
+                            .filter(|m| m.role == "assistant" && m.tok_s.is_none())
+                        {
+                            last.content = text;
+                        } else {
+                            sess.msgs.push(ChatEntry {
+                                role: "assistant".into(),
+                                content: text,
+                                tok_s: None,
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
+                }
                 Msg::ChatDone { sid, res } => {
                     self.chat_busy = false;
                     if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
@@ -979,13 +1076,29 @@ impl App {
                         match res {
                             Ok((text, tps)) => {
                                 self.last_tok_s = tps;
-                                sess.msgs.push(ChatEntry {
-                                    role: "assistant".into(),
-                                    content: text,
-                                    tok_s: tps,
-                                });
+                                if let Some(last) = sess
+                                    .msgs
+                                    .last_mut()
+                                    .filter(|m| m.role == "assistant" && m.tok_s.is_none())
+                                {
+                                    last.content = text;
+                                    last.tok_s = tps;
+                                } else {
+                                    sess.msgs.push(ChatEntry {
+                                        role: "assistant".into(),
+                                        content: text,
+                                        tok_s: tps,
+                                    });
+                                }
                             }
                             Err(e) => {
+                                if sess
+                                    .msgs
+                                    .last()
+                                    .is_some_and(|m| m.role == "assistant" && m.tok_s.is_none() && m.content.is_empty())
+                                {
+                                    sess.msgs.pop();
+                                }
                                 let stopped = e.contains("stopped") || e.contains("cancelled") || e.contains("killed");
                                 sess.msgs.push(ChatEntry {
                                     role: "error".into(),
@@ -1190,19 +1303,35 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        let mut hist = hist_src;
+        let mut hist: Vec<ChatMsg> = Vec::with_capacity(hist_src.len() + 2);
+        let sys = self.cfg.system_prompt.trim();
+        if !sys.is_empty() {
+            hist.push(ChatMsg {
+                role: "system".into(),
+                content: sys.to_string(),
+            });
+        }
+        hist.extend(hist_src);
         hist.push(ChatMsg {
             role: "user".into(),
             content: text,
         });
         let model = PathBuf::from(&self.cfg.model);
         let max_tokens = self.cfg.max_tokens;
+        let rep_penalty = self.cfg.rep_penalty;
+        let no_repeat_ngram = self.cfg.no_repeat_ngram;
+        let max_seq = self.cfg.max_seq;
+        let threads = self.cfg.threads;
         let ui = self.ui_tx.clone();
         let _ = self.worker.tx.send(Job::Chat {
             sid,
             model,
             history: hist,
             max_tokens,
+            rep_penalty,
+            no_repeat_ngram,
+            max_seq,
+            threads,
             ui,
         });
     }
@@ -1292,6 +1421,7 @@ impl App {
         self.theme().muted
     }
 
+    #[allow(dead_code)]
     fn fg_color(&self) -> egui::Color32 {
         self.theme().fg
     }
@@ -1300,10 +1430,12 @@ impl App {
         self.theme().faint
     }
 
+    #[allow(dead_code)]
     fn border_color(&self) -> egui::Color32 {
         self.theme().border
     }
 
+    #[allow(dead_code)]
     fn code_bg(&self) -> egui::Color32 {
         self.theme().code_bg
     }
@@ -1446,6 +1578,84 @@ impl App {
     // ---- Chat tab ----
     fn ui_chat(&mut self, ui: &mut egui::Ui) {
         let t = self.theme();
+        ui.horizontal(|ui| {
+            let model_lbl = if self.cfg.model.is_empty() {
+                "No model selected".to_string()
+            } else {
+                PathBuf::from(&self.cfg.model)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.cfg.model.clone())
+            };
+            ui.label(egui::RichText::new(model_lbl).strong().color(t.fg));
+            if let Some(tps) = self.last_tok_s {
+                ui.label(
+                    egui::RichText::new(format!("· {tps:.1} tok/s"))
+                        .monospace()
+                        .color(t.accent),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Export .md").on_hover_text("Copy chat as Markdown").clicked() {
+                    if let Some(sess) = self.active_session() {
+                        let md = sess
+                            .msgs
+                            .iter()
+                            .map(|m| format!("### {}\n\n{}\n", m.role, m.content))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(md);
+                        self.status_msg = "Copied chat Markdown to clipboard".into();
+                    }
+                }
+                if ui.small_button("Clear").on_hover_text("Clear messages in this chat").clicked() && !self.chat_busy_any() {
+                    if let Some(sess) = self.sessions.get_mut(self.active_chat) {
+                        sess.msgs.clear();
+                        sess.save(&self.paths.chats);
+                    }
+                }
+                let p_lbl = if self.chat_params_open { "Params ▲" } else { "Params ▼" };
+                if ui.small_button(p_lbl).clicked() {
+                    self.chat_params_open = !self.chat_params_open;
+                }
+            });
+        });
+        if self.chat_params_open {
+            egui::Frame::NONE
+                .fill(t.panel)
+                .stroke(egui::Stroke::new(1.0_f32, t.border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Max tokens:");
+                        let mut mt = self.max_tokens as i32;
+                        if ui.add(egui::Slider::new(&mut mt, 32..=4096)).changed() {
+                            self.max_tokens = mt.max(1) as u32;
+                            self.cfg.max_tokens = self.max_tokens;
+                            self.save_cfg();
+                        }
+                        ui.label("Context:");
+                        let mut sq = self.cfg.max_seq as i32;
+                        if ui.add(egui::Slider::new(&mut sq, 512..=8192).step_by(512.0)).changed() {
+                            self.cfg.max_seq = (sq.max(512) as u32 / 512) * 512;
+                            self.save_cfg();
+                        }
+                        ui.label("Rep penalty:");
+                        if ui.add(egui::Slider::new(&mut self.cfg.rep_penalty, 1.0..=1.5).step_by(0.02)).changed() {
+                            self.save_cfg();
+                        }
+                        ui.label("N-gram:");
+                        let mut ng = self.cfg.no_repeat_ngram as i32;
+                        if ui.add(egui::Slider::new(&mut ng, 0..=8)).changed() {
+                            self.cfg.no_repeat_ngram = ng.max(0) as u32;
+                            self.save_cfg();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        ui.separator();
         let msgs: Vec<ChatEntry> = self
             .active_session()
             .map(|s| s.msgs.clone())
@@ -1497,7 +1707,7 @@ impl App {
                                     |ui| {
                                         egui::Frame::NONE
                                             .fill(t.user_bubble)
-                                            .stroke(egui::Stroke::new(1.0, t.border))
+                                            .stroke(egui::Stroke::new(1.0_f32, t.border))
                                             .corner_radius(egui::CornerRadius::same(12))
                                             .inner_margin(egui::Margin::symmetric(12, 9))
                                             .show(ui, |ui| {
@@ -1512,7 +1722,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     egui::Frame::NONE
                                         .fill(t.bot_bubble)
-                                        .stroke(egui::Stroke::new(1.0, t.border))
+                                        .stroke(egui::Stroke::new(1.0_f32, t.border))
                                         .corner_radius(egui::CornerRadius::same(12))
                                         .inner_margin(egui::Margin::symmetric(12, 9))
                                         .show(ui, |ui| {
@@ -1576,7 +1786,7 @@ impl App {
                     let name = self.pending_files[i].0.clone();
                     egui::Frame::NONE
                         .fill(t.code_bg)
-                        .stroke(egui::Stroke::new(1.0, t.border))
+                        .stroke(egui::Stroke::new(1.0_f32, t.border))
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
@@ -1979,12 +2189,37 @@ impl App {
                 self.apply_theme_static(ui.ctx());
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Max tokens:");
             let mut mt = self.max_tokens as i32;
             if ui.add(egui::Slider::new(&mut mt, 1..=8192)).changed() {
                 self.max_tokens = mt.max(1) as u32;
                 self.cfg.max_tokens = self.max_tokens;
+                self.save_cfg();
+            }
+            ui.label("Context (seq):");
+            let mut sq = self.cfg.max_seq as i32;
+            if ui.add(egui::Slider::new(&mut sq, 512..=8192).step_by(512.0)).changed() {
+                self.cfg.max_seq = (sq.max(512) as u32 / 512) * 512;
+                self.save_cfg();
+            }
+            ui.label("Rep penalty:");
+            if ui.add(egui::Slider::new(&mut self.cfg.rep_penalty, 1.0..=1.5).step_by(0.02)).changed() {
+                self.save_cfg();
+            }
+            ui.label("No-repeat n-gram:");
+            let mut ng = self.cfg.no_repeat_ngram as i32;
+            if ui.add(egui::Slider::new(&mut ng, 0..=8)).changed() {
+                self.cfg.no_repeat_ngram = ng.max(0) as u32;
+                self.save_cfg();
+            }
+            let max_thr = std::thread::available_parallelism()
+                .map(|n| n.get() as i32)
+                .unwrap_or(16);
+            ui.label("CPU threads (0=auto):");
+            let mut th = self.cfg.threads as i32;
+            if ui.add(egui::Slider::new(&mut th, 0..=max_thr)).changed() {
+                self.cfg.threads = th.max(0) as u32;
                 self.save_cfg();
             }
             ui.label("Agent steps:");
@@ -1995,6 +2230,18 @@ impl App {
                 self.save_cfg();
             }
         });
+        ui.add_space(4.0);
+        ui.label("System prompt:");
+        if ui
+            .add(
+                egui::TextEdit::multiline(&mut self.cfg.system_prompt)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            self.save_cfg();
+        }
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
@@ -2075,18 +2322,18 @@ impl App {
         v.faint_bg_color = t.sidebar;
         v.override_text_color = Some(t.fg);
         v.hyperlink_color = accent;
-        v.window_stroke = egui::Stroke::new(1.0, t.border);
+        v.window_stroke = egui::Stroke::new(1.0_f32, t.border);
         v.widgets.noninteractive.bg_fill = t.panel;
-        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, t.fg);
         v.widgets.inactive.bg_fill = t.panel;
-        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, t.fg);
         v.widgets.hovered.bg_fill = accent.gamma_multiply(0.28);
-        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, t.fg);
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, t.fg);
         v.widgets.active.bg_fill = accent;
-        v.widgets.active.fg_stroke = egui::Stroke::new(1.0, if t.dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, if t.dark { egui::Color32::WHITE } else { egui::Color32::BLACK });
         v.widgets.open.bg_fill = t.sidebar;
         v.selection.bg_fill = accent.gamma_multiply(0.45);
-        v.selection.stroke = egui::Stroke::new(1.0, accent);
+        v.selection.stroke = egui::Stroke::new(1.0_f32, accent);
         v.code_bg_color = t.code_bg;
         ctx.set_style(style);
     }
