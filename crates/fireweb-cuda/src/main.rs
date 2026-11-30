@@ -2584,6 +2584,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     println!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
     let runner = run::load_model(&ctx, &model_path, max_seq, threads)?;
+    runner.warmup_graphs(&kernels)?;
     let prof = std::env::var_os("FIREWEB_PROFILE").is_some();
     if prof {
         if let Ok((free, total)) = ctx.mem_info() {
@@ -2662,6 +2663,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     eprintln!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
     let runner = run::load_model(&ctx, &model_path, max_seq, threads)?;
+    runner.warmup_graphs(&kernels)?;
 
     let stdin = std::io::stdin();
     let mut reader = BufReader::with_capacity(1 << 20, stdin.lock());

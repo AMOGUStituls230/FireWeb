@@ -1747,6 +1747,144 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// Capture one `graph_batch`-step ping-pong decode CUDA graph into `dec.slots[slot_idx]`.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_ping_slot(
+        &self,
+        kernels: &Kernels<'_>,
+        dec: &mut DecodeGraphSet<'a>,
+        slot_idx: usize,
+        capture_pos: u32,
+        splits_bucket: u32,
+        graph_batch: usize,
+        eff_pen: f32,
+    ) -> Result<Option<usize>, String> {
+        let edev_ptr = match self.embd_ptr() {
+            Some(p) if dec.ngram_zero && graph_batch > 0 => p,
+            _ => return Ok(None),
+        };
+        if let Some(idx) = dec.slots[slot_idx]
+            .graphs_n
+            .iter()
+            .position(|(s, _)| *s == splits_bucket)
+        {
+            return Ok(Some(idx));
+        }
+        let ring_bytes = graph_batch * 4;
+        if dec.slots[slot_idx].ring_dev.is_none() {
+            dec.slots[slot_idx].ring_dev = Some(self.cuda_ctx.alloc_bytes(ring_bytes)?);
+        }
+        if dec.slots[slot_idx].ring_pin.is_none() {
+            dec.slots[slot_idx].ring_pin = Some(self.cuda_ctx.alloc_pinned(ring_bytes)?);
+        }
+        if dec.tok_out.is_none() {
+            dec.tok_out = Some(self.cuda_ctx.alloc_bytes(8)?);
+        }
+        let tok_out_ptr = dec.tok_out.as_ref().unwrap().ptr;
+        let ring_dev = dec.slots[slot_idx].ring_dev.as_ref().unwrap();
+        let ring_ptr = ring_dev.ptr;
+        let ring_pin = dec.slots[slot_idx].ring_pin.as_ref().unwrap();
+        let h = self.engine.cfg.hidden_dim;
+        let rep_pen_on = (eff_pen - 1.0).abs() > 1e-6;
+        let stream = &self.stream;
+        let exec = (|| -> Result<CudaGraphExec<'_>, String> {
+            stream.begin_capture()?;
+            for step_i in 0..graph_batch as u32 {
+                kernels.embed_q4_k(stream, self.engine.x.ptr, edev_ptr, self.tok_dev.ptr, h)?;
+                self.engine
+                    .forward_token_no_iop(kernels, stream, capture_pos + graph_batch as u32)?;
+                self.output_norm_lm_head(kernels, stream, self.engine.x.ptr, h)?;
+                kernels.argmax(
+                    stream,
+                    tok_out_ptr,
+                    self.logits.ptr,
+                    self.counts_dev.as_ref().unwrap().ptr,
+                    self.ban_dev.ptr,
+                    self.vocab as u32,
+                    eff_pen,
+                )?;
+                if rep_pen_on {
+                    kernels.token_count_bump(
+                        stream,
+                        self.counts_dev.as_ref().unwrap().ptr,
+                        tok_out_ptr,
+                    )?;
+                }
+                kernels.tok_step_epilogue(
+                    stream,
+                    tok_out_ptr,
+                    self.tok_dev.ptr,
+                    ring_ptr,
+                    step_i,
+                    self.engine.iop.ptr,
+                )?;
+            }
+            ring_dev.download_async_into_pinned(ring_pin, ring_bytes, stream)?;
+            stream.end_capture()
+        })();
+        if let Ok(exec) = exec {
+            dec.slots[slot_idx].graphs_n.push((splits_bucket, exec));
+            Ok(Some(dec.slots[slot_idx].graphs_n.len() - 1))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Pre-capture decode ping-pong graphs and prefill chunk graphs across all
+    /// reachable `attention_splits` buckets so short replies and long-context
+    /// bucket crossings incur zero mid-generation capture stalls.
+    pub fn warmup_graphs(&self, kernels: &Kernels<'_>) -> Result<(), String> {
+        if std::env::var_os("FIREWEB_NO_GRAPH").is_some() || self.embd_ptr().is_none() {
+            return Ok(());
+        }
+        let max_seq = self.engine.cfg.max_seq.max(1);
+        let is_hybrid = self.engine.hybrid.is_some();
+        let mut buckets: Vec<(u32, u32)> = Vec::new();
+        if is_hybrid {
+            buckets.push((0, 16.min(max_seq)));
+        } else {
+            for &probe in &[16u32, 656u32, 2576u32] {
+                if probe <= max_seq || buckets.is_empty() {
+                    let pos = probe.min(max_seq.saturating_sub(1));
+                    let sp = attention_splits(probe.min(max_seq));
+                    if !buckets.iter().any(|(s, _)| *s == sp) {
+                        buckets.push((sp, pos));
+                    }
+                }
+            }
+        }
+
+        let graph_batch: usize = std::env::var("FIREWEB_GRAPH_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8);
+        let mut gc = self.graph_cache.borrow_mut();
+        if graph_batch > 0 {
+            for &rep_pen in &[1.0f32, 1.06f32] {
+                let dec = gc.decode_set(rep_pen.to_bits(), graph_batch, true);
+                for &(sp, pos) in &buckets {
+                    let _ = self.capture_ping_slot(kernels, dec, 0, pos, sp, graph_batch, rep_pen)?;
+                    let _ = self.capture_ping_slot(kernels, dec, 1, pos, sp, graph_batch, rep_pen)?;
+                }
+            }
+        }
+
+        let cap = (max_seq as usize).max(4096);
+        if gc.toks_cap < cap {
+            gc.toks_dev = Some(self.cuda_ctx.alloc_bytes(cap * 4)?);
+            gc.toks_pin = Some(self.cuda_ctx.alloc_pinned(cap * 4)?);
+            gc.toks_cap = cap;
+        }
+        if self.prefill_batch_eligible() && std::env::var_os("FIREWEB_NO_PREFILL_GRAPH").is_none() {
+            for &(_, pos) in &buckets {
+                let pos_end = pos.max(8).min(max_seq);
+                let _ = gc.chunk_graph(kernels, &self.stream, self, 8, 8, pos_end);
+                let _ = gc.chunk_graph(kernels, &self.stream, self, 4, 4, pos_end);
+            }
+        }
+        self.stream.sync()
+    }
+
     /// Embed one token id into `engine.x`, using GPU `embed_q4_k` whenever a
     /// device-accessible embedding pointer exists (same condition the decode
     /// CUDA graph uses). The CPU `embd_raw` path is only a fallback for models
@@ -2586,83 +2724,19 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
         let mut gc = runner.graph_cache.borrow_mut();
         let dec = gc.decode_set(rep_key, graph_batch, ngram_zero);
 
-        let capture_slot = |dec: &mut DecodeGraphSet<'a>,
-                            slot_idx: usize,
-                            capture_pos: u32,
-                            splits_bucket: u32|
-         -> Result<Option<usize>, String> {
-            if !ngram_zero || !embd_some || graph_batch == 0 {
-                return Ok(None);
-            }
-            if let Some(idx) = dec.slots[slot_idx]
-                .graphs_n
-                .iter()
-                .position(|(s, _)| *s == splits_bucket)
-            {
-                return Ok(Some(idx));
-            }
-            let ring_bytes = graph_batch * 4;
-            if dec.slots[slot_idx].ring_dev.is_none() {
-                dec.slots[slot_idx].ring_dev = Some(runner.cuda_ctx.alloc_bytes(ring_bytes)?);
-            }
-            if dec.slots[slot_idx].ring_pin.is_none() {
-                dec.slots[slot_idx].ring_pin = Some(runner.cuda_ctx.alloc_pinned(ring_bytes)?);
-            }
-            if dec.tok_out.is_none() {
-                dec.tok_out = Some(runner.cuda_ctx.alloc_bytes(8)?);
-            }
-            let tok_out_ptr = dec.tok_out.as_ref().unwrap().ptr;
-            let ring_dev = dec.slots[slot_idx].ring_dev.as_ref().unwrap();
-            let ring_pin = dec.slots[slot_idx].ring_pin.as_ref().unwrap();
-            let ring_ptr = ring_dev.ptr;
-            let edev_ptr = runner.embd_ptr().unwrap();
-            let exec = (|| -> Result<CudaGraphExec<'_>, String> {
-                stream.begin_capture()?;
-                for step_i in 0..graph_batch as u32 {
-                    kernels.embed_q4_k(stream, runner.engine.x.ptr, edev_ptr, runner.tok_dev.ptr, h)?;
-                    runner.engine.forward_token_no_iop(kernels, stream, capture_pos + graph_batch as u32)?;
-                    runner.output_norm_lm_head(kernels, stream, runner.engine.x.ptr, h)?;
-                    kernels.argmax(
-                        stream,
-                        tok_out_ptr,
-                        runner.logits.ptr,
-                        runner.counts_dev.as_ref().unwrap().ptr,
-                        runner.ban_dev.ptr,
-                        runner.vocab as u32,
-                        eff_pen,
-                    )?;
-                    if rep_pen_on {
-                        kernels.token_count_bump(stream, runner.counts_dev.as_ref().unwrap().ptr, tok_out_ptr)?;
-                    }
-                    kernels.tok_step_epilogue(
-                        stream,
-                        tok_out_ptr,
-                        runner.tok_dev.ptr,
-                        ring_ptr,
-                        step_i,
-                        runner.engine.iop.ptr,
-                    )?;
-                }
-                ring_dev.download_async_into_pinned(ring_pin, ring_bytes, stream)?;
-                stream.end_capture()
-            })();
-            if let Ok(exec) = exec {
-                dec.slots[slot_idx].graphs_n.push((splits_bucket, exec));
-                Ok(Some(dec.slots[slot_idx].graphs_n.len() - 1))
-            } else {
-                Ok(None)
-            }
-        };
-
         let is_hybrid = runner.engine.hybrid.is_some();
         let init_splits = if !is_hybrid {
             attention_splits(pos + graph_batch as u32)
         } else {
             0
         };
-        let s0_ok = capture_slot(dec, 0, pos, init_splits)?.is_some();
+        let s0_ok = runner
+            .capture_ping_slot(kernels, dec, 0, pos, init_splits, graph_batch, eff_pen)?
+            .is_some();
         let s1_ok = if s0_ok {
-            capture_slot(dec, 1, pos, init_splits)?.is_some()
+            runner
+                .capture_ping_slot(kernels, dec, 1, pos, init_splits, graph_batch, eff_pen)?
+                .is_some()
         } else {
             false
         };
@@ -2690,30 +2764,22 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
             let mut toks = vec![0u32; graph_batch];
             let mut q_pos = pos;
             let mut queued: [Option<usize>; 2] = [None, None];
-            if let (Some(g0), Some(g1)) = (
-                capture_slot(dec, 0, q_pos, init_splits)?,
-                capture_slot(dec, 1, q_pos, init_splits)?,
-            ) {
+            // Launch only slot 0 on the very first batch so short replies (<=8 tokens)
+            // don't pay for a speculative slot-1 batch that gets discarded on EOS.
+            // Multi-batch replies immediately fill both ping-pong slots after batch 0.
+            if let Some(g0) = runner.capture_ping_slot(
+                kernels,
+                dec,
+                0,
+                q_pos,
+                init_splits,
+                graph_batch,
+                eff_pen,
+            )? {
                 dec.slots[0].graphs_n[g0].1.launch(stream)?;
                 stream.record(&runner.ev_a)?;
                 queued[0] = Some(g0);
                 q_pos += graph_batch as u32;
-
-                if out.len() + 2 * graph_batch <= max_new
-                    && q_pos + graph_batch as u32 <= runner.engine.cfg.max_seq
-                {
-                    let sp1 = if !is_hybrid {
-                        attention_splits(q_pos + graph_batch as u32)
-                    } else {
-                        0
-                    };
-                    if sp1 == init_splits {
-                        dec.slots[1].graphs_n[g1].1.launch(stream)?;
-                        stream.record(&runner.ev_b)?;
-                        queued[1] = Some(g1);
-                        q_pos += graph_batch as u32;
-                    }
-                }
             }
 
             let mut cur = 0usize;
@@ -2786,7 +2852,15 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
                     };
                     if was_other_queued {
                         if dec.slots[cur].graphs_n.iter().any(|(s, _)| *s == next_sp) {
-                            if let Some(g_next) = capture_slot(dec, cur, q_pos, next_sp)? {
+                            if let Some(g_next) = runner.capture_ping_slot(
+                                kernels,
+                                dec,
+                                cur,
+                                q_pos,
+                                next_sp,
+                                graph_batch,
+                                eff_pen,
+                            )? {
                                 dec.slots[cur].graphs_n[g_next].1.launch(stream)?;
                                 if cur == 0 {
                                     stream.record(&runner.ev_a)?;
@@ -2798,11 +2872,27 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
                             }
                         }
                     } else {
-                        // Queue was empty (e.g. after crossing split boundary):
+                        // Queue was empty (e.g. after batch 0 or crossing split boundary):
                         // capture BOTH slots while stream is quiescent, then enqueue 1 or 2.
                         if let (Some(g_cur), Some(g_oth)) = (
-                            capture_slot(dec, cur, q_pos, next_sp)?,
-                            capture_slot(dec, other, q_pos, next_sp)?,
+                            runner.capture_ping_slot(
+                                kernels,
+                                dec,
+                                cur,
+                                q_pos,
+                                next_sp,
+                                graph_batch,
+                                eff_pen,
+                            )?,
+                            runner.capture_ping_slot(
+                                kernels,
+                                dec,
+                                other,
+                                q_pos,
+                                next_sp,
+                                graph_batch,
+                                eff_pen,
+                            )?,
                         ) {
                             dec.slots[cur].graphs_n[g_cur].1.launch(stream)?;
                             if cur == 0 {

@@ -9,6 +9,8 @@
 > 🇷🇺 [Русский (`promo_ru.mp4`)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_ru.mp4) ·
 > 🇨🇳 [中文 (`promo_zh.mp4`)](https://raw.githubusercontent.com/AMOGUStituls230/FireWeb/main/marketing/promo_zh.mp4)  
 > *(Tip for inline GitHub MP4 player with sound: drag `marketing/promo_*.mp4` into any GitHub Issue/PR draft and paste the generated `https://github.com/user-attachments/assets/...` URL on its own line below.)*
+>
+> **Architecture & Contributor Guide:** [Dev.MD](Dev.MD)
 
 FireWeb is a unified Rust + CUDA/PTX + AVX2 SIMD + Python (`transformers`-compatible) inference engine designed to run large Dense (up to 27B) and Mixture-of-Experts (MoE, 30B+) models on consumer hardware like an **NVIDIA RTX 3050 8 GB + 16 GB DDR4 RAM** without quality-destroying 1–3 bit quantization.
 
