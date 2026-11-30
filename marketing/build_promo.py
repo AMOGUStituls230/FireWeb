@@ -664,7 +664,7 @@ def render_s6_outro(lang: str, dur: float, out_mp4: Path) -> None:
     draw_centered(d, 480, "pip install -e python", f_code, ACCENT2)
     draw_centered(d, 542, "fireweb run model.fwb --engine rust", f_code, FG)
 
-    draw_pill(d, W // 2, 725, "github.com/Alexeiy178/FireWeb", f_url, PANEL_HI, BORDER_HI, ACCENT_SOFT, pad_x=34, pad_y=16)
+    draw_pill(d, W // 2, 725, "github.com/AMOGUStituls230/FireWeb", f_url, PANEL_HI, BORDER_HI, ACCENT_SOFT, pad_x=34, pad_y=16)
 
     p = WORK / f"{lang}_s6.png"
     img.save(p)
