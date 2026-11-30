@@ -23,7 +23,7 @@ drawtext=fontfile='$FR':text='github.com/AMOGUStituls230/FireWeb':fontsize=36:fo
 -c:v libx264 -pix_fmt yuv420p -crf 18 video/s2.mp4
 
 # ---------- S3: speed charts (9s) ----------
-ffmpeg -y -f lavfi -i "color=c=black:s=${W}x${H}:d=9:r=25" -i $A/speed_bw.png -i $A/vram_bw.png -filter_complex "[1:v]scale=1500:-1,format=gray,eq=contrast=1.15[bw1];[2:v]scale=1500:-1,format=gray,eq=contrast=1.15[bw2];[0:v][bw1]overlay=(W-w)/2:140:enable='lt(t,4.5)'[v1];[v1][bw2]overlay=(W-w)/2:140:enable='gte(t,4.5)'[v2];[v2]drawtext=fontfile='$FB':text='SPEED - decode tok/s':fontsize=60:fontcolor=white:x=(w-text_w)/2:y=60:enable='lt(t,4.5)'[a1];[a1]drawtext=fontfile='$FR':text='1.18x Qwen3-4B   1.74x Ling-3.0  vs Ollama':fontsize=42:fontcolor=white:x=(w-text_w)/2:y=960:enable='lt(t,4.5)'[a2];[a2]drawtext=fontfile='$FR':text='up to 1.81x vs llama.cpp on MoE':fontsize=36:fontcolor=0xaaaaaa:x=(w-text_w)/2:y=960:enable='gte(t,4.5)'[a3];[a3]drawtext=fontfile='$FR':text='VRAM - peak usage':fontsize=60:fontcolor=white:x=(w-text_w)/2:y=60:enable='gte(t,4.5)'[vout]" -map "[vout]" -c:v libx264 -pix_fmt yuv420p -crf 18 video/s3.mp4
+ffmpeg -y -f lavfi -i "color=c=black:s=${W}x${H}:d=9:r=25" -i $A/speed_bw.png -i $A/vram_bw.png -filter_complex "[1:v]scale=1500:-1,format=gray,eq=contrast=1.15[bw1];[2:v]scale=1500:-1,format=gray,eq=contrast=1.15[bw2];[0:v][bw1]overlay=(W-w)/2:140:enable='lt(t,4.5)'[v1];[v1][bw2]overlay=(W-w)/2:140:enable='gte(t,4.5)'[v2];[v2]drawtext=fontfile='$FB':text='SPEED - decode tok/s':fontsize=60:fontcolor=white:x=(w-text_w)/2:y=60:enable='lt(t,4.5)'[a1];[a1]drawtext=fontfile='$FR':text='1.27x Qwen3-4B   1.78x Ling-3.0  vs Ollama':fontsize=42:fontcolor=white:x=(w-text_w)/2:y=960:enable='lt(t,4.5)'[a2];[a2]drawtext=fontfile='$FR':text='up to 1.58x vs llama.cpp on MoE':fontsize=36:fontcolor=0xaaaaaa:x=(w-text_w)/2:y=960:enable='gte(t,4.5)'[a3];[a3]drawtext=fontfile='$FR':text='VRAM - peak usage':fontsize=60:fontcolor=white:x=(w-text_w)/2:y=60:enable='gte(t,4.5)'[vout]" -map "[vout]" -c:v libx264 -pix_fmt yuv420p -crf 18 video/s3.mp4
 
 # ---------- S4: load time (5s) ----------
 ffmpeg -y -f lavfi -i "color=c=black:s=${W}x${H}:d=5:r=25" -vf "\
@@ -48,7 +48,7 @@ drawbox=x=500:y=230:w=1180:h=60:c=0x222222:t=fill,\
 drawtext=fontfile='$FR':text='FireWeb- silicon dreams in parallel streams...':fontsize=30:fontcolor=white:x=530:y=248:enable='gte(t,3.0)',\
 drawbox=x=500:y=320:w=1180:h=60:c=0x222222:t=fill,\
 drawtext=fontfile='$FR':text='Agent- creating pong.html in workspace...':fontsize=30:fontcolor=white:x=530:y=338:enable='gte(t,5.0)',\
-drawtext=fontfile='$FR':text='214 tok/s   •   4.8 GB VRAM':fontsize=32:fontcolor=0xaaaaaa:x=530:y=940,\
+drawtext=fontfile='$FR':text='220 tok/s   •   4.6 GB VRAM':fontsize=32:fontcolor=0xaaaaaa:x=530:y=940,\
 drawtext=fontfile='$FB':text='custom themes  •  own backgrounds  •  MCP  •  agent modes':fontsize=34:fontcolor=white:x=(w-text_w)/2:y=1030:enable='gte(t,7.0)',\
 drawtext=fontfile='$FR':text='paste a HuggingFace link → Q4_K_M → .fwb, GGUF deleted. two clicks.':fontsize=30:fontcolor=0xaaaaaa:x=(w-text_w)/2:y=700:enable='gte(t,8.0)'" \
 -c:v libx264 -pix_fmt yuv420p -crf 18 video/s5.mp4

@@ -1941,9 +1941,10 @@ FWBMR_DONE:
     .reg .u32 %row0, %row_s, %pk0, %pk1, %pk2, %pk3;
     .reg .u32 %pk0n, %pk1n, %pk2n, %pk3n;
     .reg .u32 %pk0nn, %pk1nn, %pk2nn, %pk3nn;
+    .reg .u32 %pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn;
     .reg .u32 %q, %sb, %suboff, %off32, %mask;
-    .reg .f16 %scale_h, %scale_hn;
-    .reg .f32 %scal, %scaln, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
+    .reg .f16 %scale_h, %scale_hn, %scale_hnn;
+    .reg .f32 %scal, %scaln, %scalnn, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
     .reg .f32 %blk, %fq, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %other;
     .reg .pred %p, %ps, %pv0, %pv1, %pv2, %pv3, %pn;
 
@@ -2008,8 +2009,8 @@ FWBMR_DONE:
     mov.f32 %acc3, 0.0;
     mov.u32 %mask, 0xffffffff;
 
-    // Prime iteration-0 AND iteration-1 weight/scale loads (double-buffered
-    // depth-2 pipeline) so two superblocks of DRAM traffic are in flight.
+    // Prime iteration-0..2 weight/scale loads (depth-3 pipeline) so three
+    // superblocks of DRAM traffic are in flight.
     setp.lt.u32 %pn, %s, %n_super;
     @%pn ld.global.cs.v4.u32 {%pk0, %pk1, %pk2, %pk3}, [%a0];
     @%pn ld.global.cs.b16 %scale_h, [%saddr];
@@ -2023,15 +2024,22 @@ FWBMR_DONE:
     mov.f32 %scaln, 0.0;
     @%ps cvt.f32.f16 %scaln, %scale_hn;
 
+    add.u32 %off32, %s, 2;
+    setp.lt.u32 %pn, %off32, %n_super;
+    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
+    @%pn ld.global.cs.b16 %scale_hnn, [%saddr + 1152];
+    mov.f32 %scalnn, 0.0;
+    @%ps cvt.f32.f16 %scalnn, %scale_hnn;
+
 FWBMRP_LOOP:
     setp.ge.u32 %p, %s, %n_super;
     @%p bra FWBMRP_REDUCE;
 
-    // Software prefetch depth-2: issue superblock s+2's weights + scale now.
-    add.u32 %off32, %s, 2;
+    // Software prefetch depth-3: issue superblock s+3's weights + scale now.
+    add.u32 %off32, %s, 3;
     setp.lt.u32 %pn, %off32, %n_super;
-    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
-    @%pn ld.global.cs.b16 %scale_hn, [%saddr + 1152];
+    @%pn ld.global.cs.v4.u32 {%pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn}, [%a0 + 1728];
+    @%pn ld.global.cs.b16 %scale_hnn, [%saddr + 1728];
 
     ld.global.nc.L2::128B.v4.f32 {%x0, %x1, %x2, %x3}, [%x_addr];
     ld.global.nc.L2::128B.v4.f32 {%x4, %x5, %x6, %x7}, [%x_addr + 16];
@@ -2178,7 +2186,7 @@ FWBMRP_NEXT:
     add.u64 %saddr, %saddr, 576;
     add.u64 %x_addr, %x_addr, 1024;
     add.u32 %s, %s, 1;
-    // Rotate depth-2 pipeline: cur<-nxt<-nn.
+    // Rotate depth-3 pipeline: cur<-nxt<-nn<-nnn.
     mov.u32 %pk0, %pk0n;
     mov.u32 %pk1, %pk1n;
     mov.u32 %pk2, %pk2n;
@@ -2187,9 +2195,14 @@ FWBMRP_NEXT:
     mov.u32 %pk1n, %pk1nn;
     mov.u32 %pk2n, %pk2nn;
     mov.u32 %pk3n, %pk3nn;
+    mov.u32 %pk0nn, %pk0nnn;
+    mov.u32 %pk1nn, %pk1nnn;
+    mov.u32 %pk2nn, %pk2nnn;
+    mov.u32 %pk3nn, %pk3nnn;
     mov.f32 %scal, %scaln;
-    mov.f32 %scaln, 0.0;
-    @%ps cvt.f32.f16 %scaln, %scale_hn;
+    mov.f32 %scaln, %scalnn;
+    mov.f32 %scalnn, 0.0;
+    @%ps cvt.f32.f16 %scalnn, %scale_hnn;
     bra FWBMRP_LOOP;
 
 FWBMRP_REDUCE:
@@ -2327,9 +2340,10 @@ FWBMRP_DONE:
     .reg .u32 %row0, %row_s, %pk0, %pk1, %pk2, %pk3;
     .reg .u32 %pk0n, %pk1n, %pk2n, %pk3n;
     .reg .u32 %pk0nn, %pk1nn, %pk2nn, %pk3nn;
+    .reg .u32 %pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn;
     .reg .u32 %q, %sb, %suboff, %off32, %mask;
-    .reg .f16 %scale_h, %scale_hn;
-    .reg .f32 %scal, %scaln, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
+    .reg .f16 %scale_h, %scale_hn, %scale_hnn;
+    .reg .f32 %scal, %scaln, %scalnn, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
     .reg .f32 %blk, %fq, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %other;
     .reg .f32 %g0, %g1, %g2, %g3, %u0, %u1, %u2, %u3, %gt, %ut, %st;
     .reg .pred %p, %ps, %pv0, %pv1, %pv2, %pv3, %pn;
@@ -2398,7 +2412,7 @@ FWBMRP_DONE:
     mov.f32 %acc3, 0.0;
     mov.u32 %mask, 0xffffffff;
 
-    // Prime iteration-0 AND iteration-1 weight/scale loads (depth-2 pipeline).
+    // Prime iteration-0..2 weight/scale loads (depth-3 pipeline).
     setp.lt.u32 %pn, %s, %n_super;
     @%pn ld.global.cs.v4.u32 {%pk0, %pk1, %pk2, %pk3}, [%a0];
     @%pn ld.global.cs.b16 %scale_h, [%saddr];
@@ -2412,15 +2426,22 @@ FWBMRP_DONE:
     mov.f32 %scaln, 0.0;
     @%ps cvt.f32.f16 %scaln, %scale_hn;
 
+    add.u32 %off32, %s, 2;
+    setp.lt.u32 %pn, %off32, %n_super;
+    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
+    @%pn ld.global.cs.b16 %scale_hnn, [%saddr + 1152];
+    mov.f32 %scalnn, 0.0;
+    @%ps cvt.f32.f16 %scalnn, %scale_hnn;
+
 FWBMRS_LOOP:
     setp.ge.u32 %p, %s, %n_super;
     @%p bra FWBMRS_REDUCE;
 
-    // Software prefetch depth-2: issue superblock s+2's weights + scale now.
-    add.u32 %off32, %s, 2;
+    // Software prefetch depth-3: issue superblock s+3's weights + scale now.
+    add.u32 %off32, %s, 3;
     setp.lt.u32 %pn, %off32, %n_super;
-    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
-    @%pn ld.global.cs.b16 %scale_hn, [%saddr + 1152];
+    @%pn ld.global.cs.v4.u32 {%pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn}, [%a0 + 1728];
+    @%pn ld.global.cs.b16 %scale_hnn, [%saddr + 1728];
 
     // ---- fused SwiGLU x-path: x[i] = silu(gate[i]) * up[i] ----
     // Two 128-bit loads per buffer cover this lane's 8 elements; the swiglu
@@ -2639,7 +2660,7 @@ FWBMRS_NEXT:
     add.u64 %x_addr, %x_addr, 1024;
     add.u64 %u_addr, %u_addr, 1024;
     add.u32 %s, %s, 1;
-    // Rotate depth-2 pipeline: cur<-nxt<-nn.
+    // Rotate depth-3 pipeline: cur<-nxt<-nn<-nnn.
     mov.u32 %pk0, %pk0n;
     mov.u32 %pk1, %pk1n;
     mov.u32 %pk2, %pk2n;
@@ -2648,9 +2669,14 @@ FWBMRS_NEXT:
     mov.u32 %pk1n, %pk1nn;
     mov.u32 %pk2n, %pk2nn;
     mov.u32 %pk3n, %pk3nn;
+    mov.u32 %pk0nn, %pk0nnn;
+    mov.u32 %pk1nn, %pk1nnn;
+    mov.u32 %pk2nn, %pk2nnn;
+    mov.u32 %pk3nn, %pk3nnn;
     mov.f32 %scal, %scaln;
-    mov.f32 %scaln, 0.0;
-    @%ps cvt.f32.f16 %scaln, %scale_hn;
+    mov.f32 %scaln, %scalnn;
+    mov.f32 %scalnn, 0.0;
+    @%ps cvt.f32.f16 %scalnn, %scale_hnn;
     bra FWBMRS_LOOP;
 
 FWBMRS_REDUCE:
@@ -11503,9 +11529,10 @@ EIQ4K_SC_DONE:
     .reg .u32 %row0, %row_s, %pk0, %pk1, %pk2, %pk3;
     .reg .u32 %pk0n, %pk1n, %pk2n, %pk3n;
     .reg .u32 %pk0nn, %pk1nn, %pk2nn, %pk3nn;
+    .reg .u32 %pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn;
     .reg .u32 %q, %sb, %suboff, %off32, %mask;
-    .reg .f16 %scale_h, %scale_hn;
-    .reg .f32 %scal, %scaln, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
+    .reg .f16 %scale_h, %scale_hn, %scale_hnn;
+    .reg .f32 %scal, %scaln, %scalnn, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
     .reg .f32 %blk, %fq, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %other;
     .reg .pred %p, %ps, %pv0, %pv1, %pv2, %pv3, %pn;
     .reg .pred %rn_psmem;
@@ -11572,8 +11599,8 @@ EIQ4K_SC_DONE:
     mov.f32 %acc3, 0.0;
     mov.u32 %mask, 0xffffffff;
 
-    // Prime iteration-0 AND iteration-1 weight/scale loads (double-buffered
-    // depth-2 pipeline) so two superblocks of DRAM traffic are in flight.
+    // Prime iteration-0..2 weight/scale loads (depth-3 pipeline) so three
+    // superblocks of DRAM traffic are in flight.
     setp.lt.u32 %pn, %s, %n_super;
     @%pn ld.global.cs.v4.u32 {%pk0, %pk1, %pk2, %pk3}, [%a0];
     @%pn ld.global.cs.b16 %scale_h, [%saddr];
@@ -11586,6 +11613,13 @@ EIQ4K_SC_DONE:
     @%pn ld.global.cs.b16 %scale_hn, [%saddr + 576];
     mov.f32 %scaln, 0.0;
     @%ps cvt.f32.f16 %scaln, %scale_hn;
+
+    add.u32 %off32, %s, 2;
+    setp.lt.u32 %pn, %off32, %n_super;
+    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
+    @%pn ld.global.cs.b16 %scale_hnn, [%saddr + 1152];
+    mov.f32 %scalnn, 0.0;
+    @%ps cvt.f32.f16 %scalnn, %scale_hnn;
 
     // ================= fused RMSNorm prologue =================
     // Bit-identical to rmsnorm_f32: same 256-thread v4 staging order, same
@@ -11713,11 +11747,11 @@ FWBMRP_LOOP:
     setp.ge.u32 %p, %s, %n_super;
     @%p bra FWBMRP_REDUCE;
 
-    // Software prefetch depth-2: issue superblock s+2's weights + scale now.
-    add.u32 %off32, %s, 2;
+    // Software prefetch depth-3: issue superblock s+3's weights + scale now.
+    add.u32 %off32, %s, 3;
     setp.lt.u32 %pn, %off32, %n_super;
-    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
-    @%pn ld.global.cs.b16 %scale_hn, [%saddr + 1152];
+    @%pn ld.global.cs.v4.u32 {%pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn}, [%a0 + 1728];
+    @%pn ld.global.cs.b16 %scale_hnn, [%saddr + 1728];
 
     add.u32 %sxaddr, %rn_sbase, %sx32;
     ld.shared.v4.f32 {%x0, %x1, %x2, %x3}, [%sxaddr];
@@ -11865,7 +11899,7 @@ FWBMRP_NEXT:
     add.u64 %saddr, %saddr, 576;
     add.u32 %sx32, %sx32, 1024;
     add.u32 %s, %s, 1;
-    // Rotate depth-2 pipeline: cur<-nxt<-nn.
+    // Rotate depth-3 pipeline: cur<-nxt<-nn<-nnn.
     mov.u32 %pk0, %pk0n;
     mov.u32 %pk1, %pk1n;
     mov.u32 %pk2, %pk2n;
@@ -11874,9 +11908,14 @@ FWBMRP_NEXT:
     mov.u32 %pk1n, %pk1nn;
     mov.u32 %pk2n, %pk2nn;
     mov.u32 %pk3n, %pk3nn;
+    mov.u32 %pk0nn, %pk0nnn;
+    mov.u32 %pk1nn, %pk1nnn;
+    mov.u32 %pk2nn, %pk2nnn;
+    mov.u32 %pk3nn, %pk3nnn;
     mov.f32 %scal, %scaln;
-    mov.f32 %scaln, 0.0;
-    @%ps cvt.f32.f16 %scaln, %scale_hn;
+    mov.f32 %scaln, %scalnn;
+    mov.f32 %scalnn, 0.0;
+    @%ps cvt.f32.f16 %scalnn, %scale_hnn;
     bra FWBMRP_LOOP;
 
 FWBMRP_REDUCE:
@@ -12463,7 +12502,7 @@ VC_DONE:
 }
 
 // ============================================================================
-// Low-register depth-1 prefetch Q4_FWB warp-packed GEMV (quant_gemv_q4_fwb_mrp_d1)
+// Low-register depth-3 prefetch Q4_FWB warp-packed GEMV (quant_gemv_q4_fwb_mrp_d1)
 // ============================================================================
 .visible .entry quant_gemv_q4_fwb_mrp_d1(
     .param .u64 p_y,
@@ -12478,8 +12517,10 @@ VC_DONE:
     .reg .u32 %r_bid, %r_tid, %warp, %lane, %nwarps, %wg, %rows, %n_super, %s;
     .reg .u32 %row0, %row_s, %pk0, %pk1, %pk2, %pk3;
     .reg .u32 %pk0n, %pk1n, %pk2n, %pk3n;
+    .reg .u32 %pk0nn, %pk1nn, %pk2nn, %pk3nn;
+    .reg .u32 %pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn;
     .reg .u32 %q, %sb, %off32, %mask;
-    .reg .b16 %sh0, %sh1;
+    .reg .b16 %sh0, %sh1, %sh2, %sh3;
     .reg .f32 %scal, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
     .reg .f32 %blk, %fq, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %other;
     .reg .pred %p, %ps, %pv0, %pv1, %pv2, %pv3, %pn, %pns;
@@ -12544,16 +12585,30 @@ VC_DONE:
     @%pn ld.global.cs.v4.u32 {%pk0, %pk1, %pk2, %pk3}, [%a0];
     @%pns ld.global.cs.b16 %sh0, [%saddr];
 
-FWBMRPD1_LOOP:
-    setp.ge.u32 %p, %s, %n_super;
-    @%p bra FWBMRPD1_REDUCE;
-
     add.u32 %off32, %s, 1;
     setp.lt.u32 %pn, %off32, %n_super;
     and.pred %pns, %pn, %ps;
     mov.b16 %sh1, 0;
     @%pn ld.global.cs.v4.u32 {%pk0n, %pk1n, %pk2n, %pk3n}, [%a0 + 576];
     @%pns ld.global.cs.b16 %sh1, [%saddr + 576];
+
+    add.u32 %off32, %s, 2;
+    setp.lt.u32 %pn, %off32, %n_super;
+    and.pred %pns, %pn, %ps;
+    mov.b16 %sh2, 0;
+    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
+    @%pns ld.global.cs.b16 %sh2, [%saddr + 1152];
+
+FWBMRPD1_LOOP:
+    setp.ge.u32 %p, %s, %n_super;
+    @%p bra FWBMRPD1_REDUCE;
+
+    add.u32 %off32, %s, 3;
+    setp.lt.u32 %pn, %off32, %n_super;
+    and.pred %pns, %pn, %ps;
+    mov.b16 %sh3, 0;
+    @%pn ld.global.cs.v4.u32 {%pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn}, [%a0 + 1728];
+    @%pns ld.global.cs.b16 %sh3, [%saddr + 1728];
 
     ld.global.nc.L2::128B.v4.f32 {%x0, %x1, %x2, %x3}, [%x_addr];
     ld.global.nc.L2::128B.v4.f32 {%x4, %x5, %x6, %x7}, [%x_addr + 16];
@@ -12633,7 +12688,11 @@ FWBMRPD1_NEXT:
     add.u64 %x_addr, %x_addr, 1024;
     add.u32 %s, %s, 1;
     mov.u32 %pk0, %pk0n; mov.u32 %pk1, %pk1n; mov.u32 %pk2, %pk2n; mov.u32 %pk3, %pk3n;
+    mov.u32 %pk0n, %pk0nn; mov.u32 %pk1n, %pk1nn; mov.u32 %pk2n, %pk2nn; mov.u32 %pk3n, %pk3nn;
+    mov.u32 %pk0nn, %pk0nnn; mov.u32 %pk1nn, %pk1nnn; mov.u32 %pk2nn, %pk2nnn; mov.u32 %pk3nn, %pk3nnn;
     mov.b16 %sh0, %sh1;
+    mov.b16 %sh1, %sh2;
+    mov.b16 %sh2, %sh3;
     bra FWBMRPD1_LOOP;
 
 FWBMRPD1_REDUCE:
@@ -13321,7 +13380,7 @@ SWIB_DONE:
 }
 
 // ============================================================================
-// Persistent SMEM-cached (optional RMSNorm) + Q4_FWB warp-packed depth-1 GEMV:
+// Persistent SMEM-cached (optional RMSNorm) + Q4_FWB warp-packed depth-3 GEMV:
 // Launches grid=(80,1,1), block=(256,1,1) (or 128) with shared_mem=cols*4 B.
 // - Each block computes rmsnorm(x)*wn (if p_wn!=0) or stages x (if p_wn==0)
 //   into dynamic shared memory s_x[] ONCE per block (not per 16 rows!).
@@ -13345,9 +13404,10 @@ SWIB_DONE:
     .reg .u64 %w, %x, %wn, %a0, %saddr, %t64, %rs64, %res_p, %ax;
     .reg .u32 %r_bid, %r_tid, %warp, %lane, %nwarps, %total_warps, %wg, %total_wg;
     .reg .u32 %rows, %n_super, %s, %n, %nv4, %j, %sx_base, %saddr32, %off32;
-    .reg .u32 %row0, %row_s, %pk0, %pk1, %pk2, %pk3, %pk0n, %pk1n, %pk2n, %pk3n;
+    .reg .u32 %row0, %row_s, %pk0, %pk1, %pk2, %pk3, %pk0n, %pk1n, %pk2n, %pk3n, %pk0nn, %pk1nn, %pk2nn, %pk3nn;
+    .reg .u32 %pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn;
     .reg .u32 %q, %sb, %mask, %nt, %sx_off, %r_off;
-    .reg .b16 %sh0, %sh1;
+    .reg .b16 %sh0, %sh1, %sh2, %sh3;
     .reg .f32 %eps, %sum, %other, %inv, %fn, %a, %b, %c, %d, %w0, %w1, %w2, %w3;
     .reg .f32 %scal, %sc0, %sc1, %sc2, %sc3, %acc0, %acc1, %acc2, %acc3;
     .reg .f32 %blk, %fq, %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7;
@@ -13526,16 +13586,30 @@ P_WG_LOOP:
     @%pn ld.global.cs.v4.u32 {%pk0, %pk1, %pk2, %pk3}, [%a0];
     @%pns ld.global.cs.b16 %sh0, [%saddr];
 
-P_S_LOOP:
-    setp.ge.u32 %p, %s, %n_super;
-    @%p bra P_REDUCE;
-
     add.u32 %off32, %s, 1;
     setp.lt.u32 %pn, %off32, %n_super;
     and.pred %pns, %pn, %ps;
     mov.b16 %sh1, 0;
     @%pn ld.global.cs.v4.u32 {%pk0n, %pk1n, %pk2n, %pk3n}, [%a0 + 576];
     @%pns ld.global.cs.b16 %sh1, [%saddr + 576];
+
+    add.u32 %off32, %s, 2;
+    setp.lt.u32 %pn, %off32, %n_super;
+    and.pred %pns, %pn, %ps;
+    mov.b16 %sh2, 0;
+    @%pn ld.global.cs.v4.u32 {%pk0nn, %pk1nn, %pk2nn, %pk3nn}, [%a0 + 1152];
+    @%pns ld.global.cs.b16 %sh2, [%saddr + 1152];
+
+P_S_LOOP:
+    setp.ge.u32 %p, %s, %n_super;
+    @%p bra P_REDUCE;
+
+    add.u32 %off32, %s, 3;
+    setp.lt.u32 %pn, %off32, %n_super;
+    and.pred %pns, %pn, %ps;
+    mov.b16 %sh3, 0;
+    @%pn ld.global.cs.v4.u32 {%pk0nnn, %pk1nnn, %pk2nnn, %pk3nnn}, [%a0 + 1728];
+    @%pns ld.global.cs.b16 %sh3, [%saddr + 1728];
 
     ld.shared.v4.f32 {%x0, %x1, %x2, %x3}, [%sx_off];
     ld.shared.v4.f32 {%x4, %x5, %x6, %x7}, [%sx_off + 16];
@@ -13615,7 +13689,11 @@ P_NEXT_S:
     add.u32 %sx_off, %sx_off, 1024;
     add.u32 %s, %s, 1;
     mov.u32 %pk0, %pk0n; mov.u32 %pk1, %pk1n; mov.u32 %pk2, %pk2n; mov.u32 %pk3, %pk3n;
+    mov.u32 %pk0n, %pk0nn; mov.u32 %pk1n, %pk1nn; mov.u32 %pk2n, %pk2nn; mov.u32 %pk3n, %pk3nn;
+    mov.u32 %pk0nn, %pk0nnn; mov.u32 %pk1nn, %pk1nnn; mov.u32 %pk2nn, %pk2nnn; mov.u32 %pk3nn, %pk3nnn;
     mov.b16 %sh0, %sh1;
+    mov.b16 %sh1, %sh2;
+    mov.b16 %sh2, %sh3;
     bra P_S_LOOP;
 
 P_REDUCE:

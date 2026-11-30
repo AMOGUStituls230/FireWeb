@@ -12,12 +12,12 @@ FireWeb 是为本地大模型打造的**手工调优 CUDA 推理引擎**。无�
 
 | 模型 | FireWeb | Ollama | llama.cpp | 对比 Ollama |
 |---|---|---|---|---|
-| **Qwen3-4B** | **82.3 tok/s** | 63.0 | 65.5 | **+31%** |
-| **Ling-3.0-tiny (MoE)** | **214.2 tok/s** | 123.4 | 139.0 | **+74%** |
+| **Qwen3-4B** | **80.0 tok/s** | 63.0 | 65.5 | **+27%** |
+| **Ling-3.0-tiny (MoE)** | **220.0 tok/s** | 123.4 | 139.0 | **+78%** |
 
 ![显存占用](assets/vram.png)
 
-同一模型下 FireWeb 比 Ollama **更省显存**（Qwen3-4B：2.9GB vs 3.4GB）——单文件 `.fwb` 格式内嵌 GPU 就绪权重、Q8 KV 缓存、UVA 嵌入流式加载。
+同一模型下 FireWeb 比 Ollama **更省显存**（Qwen3-4B：3.3GB vs 3.6GB）——单文件 `.fwb` 格式内嵌 GPU 就绪权重、FP16 KV 缓存、UVA 嵌入流式加载。
 
 ## 为什么快（内核级优化，非配置技巧）
 

@@ -1,18 +1,19 @@
 # FireWeb — Полный статус проекта
 
-> Дата: после интеграции MoE + single-`.fwb` slab + Q8 KV. Железо: RTX 3050 8GB (sm_86, ~201-224 GB/s GDDR6), Rust nightly 1.102.
+> Дата: wave-7 (v4-LDG GEMV, attention occupancy, ping-pong graphs, swiglu/KDA fusions, depth-3 prefetch). Железо: RTX 3050 8GB (sm_86, ~201-224 GB/s GDDR6), Rust nightly 1.102.
 
 ## 1. Что это
 
 Инференс-движок LLM на чистом Rust + ручной PTX через `nvcuda.dll` (ноль CUDA toolkit, JIT на sm_86). Цель — догнать/обойти llama.cpp (Ollama) и vLLM при Q4_K_M.
 
-**Текущие числа (GPU свободен, 200-400 tok decode):**
-- **Qwen3-4B Q4_K_M compact: ~76–77 tok/s** decode, load **~1.2–2.1s** (Q8 KV path)
-- **Ling-3.0-tiny Q4_K_M (MoE): ~219–220 tok/s**, load **~4s**
-- Ollama: Qwen3-4b ~65.7 tok/s (ctx4096, 100% GPU), Ling ~127 tok/s
-- **We beat Ollama: Ling +73%, Qwen +17%**
-- Ling VRAM: 4695 MiB peak (−124 MiB от UVA-выноса token_embd)
-- Теоретический потолок dense ~2.3GB/токен @ ~180GB/s effective ≈ 78 tok/s
+**Текущие числа (serve decode-only tok/s, GPU свободен, реальные чат-промпты):**
+- **Qwen3-4B Q4_K_M compact: ~80 tok/s** stable short-ctx (пики ~83), **~63 tok/s @ctx~4k**, load **~1.2–2.1s**
+- **Ling-3.0-tiny Q4_K_M (MoE): ~220–228 tok/s**, ~227 @ctx~3.3k, load **~4s**
+- Same-GPU A/B (llama.cpp b12833, contended): Qwen **59.3** short / **51.0** @~4k; Ling **129.9**
+- Ollama: Qwen3-4b ~56.8 eval tok/s, Ling ~127 tok/s
+- **We beat llama.cpp: Qwen +34% short / +24% @4k, Ling +70–75%; beat Ollama: Qwen +41%, Ling +73%+**
+- Ling VRAM: ~4.7 GiB peak (−124 MiB от UVA-выноса token_embd)
+- Потолок dense ~2.3GB/токен @ ~180GB/s effective ≈ 78–80 tok/s — мы на ~90% roofline
 
 ## 2. Модели — формат файлов (ВАЖНО, изменилось)
 
@@ -34,14 +35,14 @@
 
 ## 3. VRAM
 
-- Qwen3-4B: пик **3643 MiB** (веса ~2.4GB + KV **Q8_0 ~300MB** + контекст/драйвер)
-- **Q8 KV cache**: `kv_is_q8=true` по умолчанию для dense grouped-attn моделей (hd%64, q/k-norms на всех слоях). ~34B/32 elems vs 64B f16 → −270MiB @seq4096. Отключение: `FIREWEB_KV_F16=1`. Гибридные (Ling KDA/MLA) — f16.
-- `PinnedDevBuf` (UVA host-mapped) реализован и протестирован — для untied `token_embd` (~130MB на Ling), **ещё не подключён** (`embd_host_dev`/`embd_is_tied` — поля-заготовки).
+- Qwen3-4B: пик **3315 MiB** (веса ~2.4GB + KV **f16** + контекст/драйвер)
+- **KV cache f16 по умолчанию** (bit-exact); Q8 opt-in: `FIREWEB_KV_Q8=1` (~−270MiB @seq4096). Гибридные (Ling KDA/MLA) — f16.
+- `PinnedDevBuf` (UVA host-mapped) реализован и **подключён**: untied `token_embd` (~124 MiB на Ling) живёт в pinned host-памяти, читается через UVA без VRAM-аллокации.
 - Tied embd dedup: `embed_q4_fwb_f32` читает lm_head напрямую — `embd_raw` не дублируется в RAM для Q4K-моделей.
 
 ## 4. Архитектура decode
 
-- **CUDA graph**: N-step unrolled (batch 16/8) — весь decode (embed_q4_k → forward → norm → lm_head → argmax → store_tok ring) в одном graph, host делает только write_iop_pinned + launch + sync. `iop_step_bump` инкрементит pos/seq_len на device между шагами.
+- **CUDA graph**: N-step unrolled ping-pong (batch 8, 2 слота double-buffered + event-sync) — весь decode (embed_q4_k → forward → norm → lm_head → argmax → store_tok ring) в одном graph, host делает только write_iop_pinned + launch. `iop_step_bump` инкрементит pos/seq_len на device между шагами. Графы кэшируются на Runner (`GraphCache`) — serve REQ переиспользует захваченные графы без recapture.
 - **GPU embed**: `embed_q4_k`/`embed_q4_fwb` gather-dequant из VRAM-весов — CPU embd_raw не нужен для Q4K (пустой), CPU-путь остался для non-Q4K.
 - **GEMV**: `quant_gemv_q4_fwb_mrp` — warp-packed, ~55-73GB/s на реальных формах. `use_dp4a` за `FIREWEB_DP4A` env (не дефолт).
 - **Attention**: fused `qk_rope_kv_f16`/`_q8` (norm+rope+KV-write одним ядром) + `gqa_attn_gqa_f16`/`_q8` (grouped, splits=8@seq4096) + `gqa_merge`.
@@ -71,12 +72,14 @@
 
 ## 7. Что не допилено (по ROI)
 
-**Decode:**
-1. Attention `gqa_attn_gqa_*` — bank conflicts hd=128 V-phase, warp-split dots, f16 smem (~0.2ms/токен, +1.5-2 tok/s)
-2. GEMV mrp running-pointer (−regs → occupancy), split-K для wo/w_down
-3. gqa_merge stride/v4 loads, argmax penalty fast-path
+**Decode (wave-7, всё сделано и verify 42/42 PASS):**
+1. ~~Attention rewrite~~ — `gqa_attn_gqa_f16`: warp-pair score split (8/8 варпов) + f16 smem K/V (39.7→22.7KB → до ~4 блоков/SM) + adaptive splits по живой позиции (ярусы 4/8/16)
+2. ~~GEMV~~ — lane-major Q4_FWB v4 repack + `ld.global.cs.v4.u32` 128-bit loads (LDG 4→1), depth-3 prefetch на всех mrp/_d1 ядрах, `.cs` hints
+3. ~~Fusions~~ — `quant_gemv_q4_fwb_mrp_swiglu` (SwiGLU в wdown, bit-exact), KDA attn-RMSNorm в `w_qkvfg` GEMV (Ling), `rmsnorm_gemv` persist
+4. ~~Graphs~~ — ping-pong double-buffered slots (event-sync), `GraphCache` на Runner (кэш между serve REQ), remainder graphs для decode И prefill tail, graph_batch=8
+5. Остаток: dp4a path (opt-in, квантует активации — не bit-exact), mega-kernel (большой проект), sampling beyond greedy
 
-**VRAM:** `embd_host_dev` PinnedDevBuf для untied embd (−130MB Ling), KV→int8-per-channel (−270MB, <0.5% потерь, отложено), арена мелких аллокаций.
+**VRAM:** KV→Q8 opt-in уже есть (`FIREWEB_KV_Q8`), scratch-алиасинг в DeviceArena (bump-аллокатор, низкий ROI), условные аллокации pb/qx/counts.
 
 **Качество:** двойное квантование Q4_K→f32→Q4_FWB; Q4_K-native GEMV = лучше PPL при том же размере (большой проект).
 
@@ -101,7 +104,7 @@ kern-rust-cuda.exe            # verify_kernels + synthetic bench
 
 ## 9. Рекомендация дальше
 
-1. **Attention rewrite** — самый большой оставшийся decode-резерв.
-2. **embd_host_dev** — маленький, −130MB VRAM на untied-моделях.
-3. **Batched prefill** — если важен TTFT на длинных промптах.
-4. Ling vs Ollama gap (69 vs 127) — профилировать MoE expert path.
+1. **Clean final benches** — GPU был под нагрузкой; свежие цифры: Qwen ~80/~63@4k, Ling ~220-228.
+2. **dp4a smoke test** (`FIREWEB_DP4A=1`) — новый prefill-путь для opt-in; A/B уже показал −3% на dense.
+3. **Mega-kernel** (`cuLaunchCooperativeKernel`) — единственная крупная оставшаяся идея, убирает per-graph launch overhead; большой проект.
+4. Ling vs llama.cpp gap закрыт (+70-75%); Qwen +34%/+24% — реклама сходится с реальными бенчами.

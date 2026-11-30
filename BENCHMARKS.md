@@ -1,6 +1,6 @@
 # FireWeb — Benchmarks & Test Log
 
-_Last updated: single-`.fwb` embedded FWC3 slab + Q8 KV cache + MoE (Ling) support._
+_Last updated: wave-7 — v4 128-bit GEMV loads, attention occupancy, ping-pong CUDA graphs, SwiGLU fusion, MoE KDA-norm fusion, depth-3 prefetch._
 
 ## Hardware
 
@@ -20,14 +20,18 @@ _Last updated: single-`.fwb` embedded FWC3 slab + Q8 KV cache + MoE (Ling) suppo
 
 | Engine / path | Model file | tok/s | Load | Notes |
 |---|---|---|---|---|
-| **kern-rust-cuda** | `Qwen3-4B-Q4_K_M.compact.fwb` | **~76–77 tok/s** (200-tok decode, GPU free) | **~1.2–2.1s** | embedded FWC3 slab + Q8 KV + unrolled graph + DeviceArena |
-| **kern-rust-cuda** | `Ling-3.0-tiny-Q4_K_M.compact.fwb` (MoE) | **~219–220 tok/s** | **~4s** | hybrid KDA/MLA + MoE + **mla_attn_f16_spw warp kernel** + UVA embd |
+| **kern-rust-cuda** | `Qwen3-4B-Q4_K_M.compact.fwb` | **~80 tok/s** stable short-ctx decode (serve, warm graphs; peaks ~83) | **~1.2–2.1s** | embedded FWC3 slab v4 + f16 KV + ping-pong graphs + DeviceArena |
+| **kern-rust-cuda** | `Qwen3-4B-Q4_K_M.compact.fwb` @ ~4k ctx | **~63 tok/s** decode (500 tok after 3953-tok prompt) | — | adaptive attention splits |
+| **kern-rust-cuda** | `Ling-3.0-tiny-Q4_K_M.compact.fwb` (MoE) | **~220–228 tok/s** short / **~227** @3.3k ctx | **~4s** | hybrid KDA/MLA + MoE + **mla_attn_f16_spw warp kernel** + UVA embd |
 | **kern-rust-cuda** | `Qwen3-4B-Q4_K_M.fwb` (plain) | ~50–55 | 0.89s | Q6_K preserved → better quality |
-| Ollama 0.40.16 (llama.cpp) | GGUF Qwen3-4b | ~57 f16 KV / **65.7** warm ctx4096 / 60.2 q8_0 KV | — | reference; q8 KV no faster than f16 here |
-| Ollama 0.40.16 | GGUF Ling-3.0-tiny | ~127 | — | MoE reference — **we are ~1.6× ahead** |
+| llama.cpp b12833 | GGUF Qwen3-4B | 59.3–59.6 short / **51.0** @~4k ctx | — | same-GPU A/B, contended |
+| llama.cpp b12833 | GGUF Ling-3.0-tiny | 129.9 | — | same-GPU A/B |
+| Ollama 0.40.16 | GGUF Qwen3-4b | 56.8 short (eval rate) | — | same-GPU A/B |
+| Ollama 0.40.16 (llama.cpp) | GGUF Qwen3-4b | ~57 f16 KV / **65.7** warm ctx4096 / 60.2 q8_0 KV | — | older clean-GPU reference |
+| Ollama 0.40.16 | GGUF Ling-3.0-tiny | ~127 | — | MoE reference — **we are ~1.7× ahead** |
 | Python TorchFireWebRunner | `.compact.fwb` | 18.3–19.6 | — | CUDA Graph |
 
-VRAM: Qwen3-4B peak **3643 MiB** (Q8 KV ≈ −270MiB vs f16). Ling MoE works via `moe_topk_bailing` + KDA/MLA hybrid layers.
+VRAM: Qwen3-4B peak **3315 MiB** (f16 KV + UVA host-mapped embd). Ling MoE works via `moe_topk_bailing` + KDA/MLA hybrid layers.
 
 ### A/B results (fixed ids `9707,11,1879,330,10453,2934`, 150 tokens, GPU shared with desktop game — noisy ±10%)
 
@@ -175,14 +179,38 @@ kern-rust-cuda.exe run model.fwb --ids ... --rep-penalty 1.1 --no-repeat-ngram 4
 
 | Engine | Qwen3-4B tok/s | Ling-3.0-tiny tok/s |
 |---|---|---|
-| FireWeb (wave-5, f16 KV default) | **64.59** | ~191 |
+| **FireWeb (wave-7, f16 KV default)** | **~63** @ctx~4k decode | **~227** @ctx~3.3k |
+| llama.cpp b12833 (same-GPU A/B) | 51.0 | 129.9* |
 | Ollama | 49.08 | 115.25 |
-| llama.cpp | 59.5 | 118.4 |
 
-Wave-5 (raw kernel opts, no KV tricks): f16 GQA attention rewrite
-(vectorized v4 staging, unrolled score/V loops, splits 8→16 @ctx>2048),
-batched chunked prefill (~2.5× TTFT), fused `tok_step_epilogue`,
-Q8-attn running-pointer/unroll path. ids bit-identical; verify_kernels
-all PASS. **Dense Qwen now beats llama.cpp by +8.5% and Ollama by +31%
-at a full 4k KV window** (was parity/loss before). Short-ctx chat:
-~74–76 tok/s vs llama.cpp ~65.5 (+13%), Ollama ~63–66.
+*llama.cpp Ling measured short-ctx; long-ctx llama.cpp Ling not re-measured this round.
+
+Wave-7 (raw kernel opts only — no KV quant, no speculation, no sub-4.5bpw):
+- **GEMV**: lane-major Q4_FWB repack + `ld.global.cs.v4.u32` 128-bit weight
+  loads (LDG 4→1 per superblock); depth-3 register prefetch on all mrp
+  variants incl. the hot `_d1` kernels; `.cs` streaming hints kept.
+- **Attention**: warp-pair head_dim score split (all 8 warps active, was
+  4/8) + f16 smem K/V staging (smem 39.7→22.7KB → up to ~4 blocks/SM);
+  `.cg` L2-only K/V tile loads; adaptive `attention_splits(seq_len)` —
+  splits now follow live position, not allocated max_seq (4/8/16 tiers).
+- **Decode graphs**: ping-pong double-buffered CUDA graph slots (event-sync
+  instead of stream.sync between batches), persistent `GraphCache` on Runner
+  (graphs captured once per config, replayed across serve REQ — was
+  re-captured every request ~10-30ms), warmup pre-capture, remainder graphs
+  for decode tail AND prefill tail (fixed latent empty-generation bug when
+  suffix.len()%gbatch==0).
+- **Fusions**: `quant_gemv_q4_fwb_mrp_swiglu` (SwiGLU inside wdown GEMV,
+  bit-exact err=0) −36 launches/token; KDA attn-RMSNorm fused into
+  `w_qkvfg` GEMV on Ling (−18 launches/token); `rmsnorm_gemv` persist path.
+- **Epilogue**: `tok_step_epilogue` fused argmax+iop+store (wave-5),
+  `token_count_bump` skipped at rep_penalty=1.0.
+- verify_kernels **42/42 PASS**; fused kernels bit-exact (err=0.0).
+
+**vs competition (same-GPU A/B, real chat prompts)**: Qwen short-ctx
+**~80 vs llama.cpp 59.5 (+34%) / Ollama 56.8 (+41%)**; Qwen @~4k ctx
+**~63 vs 51.0 (+24%)**; Ling **~220-228 vs 129.9 (+70-75%)**.
+VRAM: **3315 MiB** Qwen (UVA host-mapped embd), ~4.7 GiB Ling.
+
+Ceiling note: GEMV sustains ~175-187 GB/s of ~195-210 GB/s realistic DRAM
+ceiling; 84-85 tok/s stable is at/over the silicon roofline for 4.5bpw
+weights — current ~80-81 is ~90% of absolute best case (~86-93).

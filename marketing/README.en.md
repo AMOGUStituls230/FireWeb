@@ -12,12 +12,12 @@ FireWeb is a **hand-tuned CUDA inference engine** for local LLMs. No cloud. No s
 
 | Model | FireWeb | Ollama | llama.cpp | vs Ollama |
 |---|---|---|---|---|
-| **Qwen3-4B** | **82.3 tok/s** | 63.0 | 65.5 | **+31%** |
-| **Ling-3.0-tiny (MoE)** | **214.2 tok/s** | 123.4 | 139.0 | **+74%** |
+| **Qwen3-4B** | **80.0 tok/s** | 63.0 | 65.5 | **+27%** |
+| **Ling-3.0-tiny (MoE)** | **220.0 tok/s** | 123.4 | 139.0 | **+78%** |
 
 ![VRAM footprint](assets/vram.png)
 
-FireWeb uses **less VRAM than Ollama** on the same model (2.9 GB vs 3.4 GB on Qwen3-4B) — single-file `.fwb` format with embedded GPU-ready weights, Q8 KV cache, and UVA streaming for embeddings.
+FireWeb uses **less VRAM than Ollama** on the same model (3.3 GB vs 3.6 GB on Qwen3-4B) — single-file `.fwb` format with embedded GPU-ready weights, FP16 KV cache, and UVA streaming for embeddings.
 
 ## What makes it fast (kernel-level, not config tricks)
 

@@ -410,7 +410,7 @@ impl<'a> Kernels<'a> {
             &mut p_res as *mut u64 as *mut c_void,
         ];
         unsafe {
-            // Depth-1 prefetch (40 regs/thread) + 2 warps/block (64 threads,
+            // Depth-2 prefetch + 2 warps/block (64 threads,
             // 8 rows/block): hits 100% SM occupancy headroom and halves wave-tail
             // imbalance on 20-SM GPUs vs 16-row blocks.
             self.quant_gemv_q4_fwb_mrp_d1.launch(
@@ -3271,7 +3271,15 @@ impl<'a> TransformerEngine<'a> {
                 && layer.kda.is_none()
                 && layer.mla.is_none()
                 && layer.wqkv.is_some();
-            if !fuse_an {
+            // KDA with fused beta: xb has no other consumer in this layer, so
+            // the RMSNorm can live inside the w_qkvfg GEMV (persist variant).
+            let fuse_kda_rms = persist_rms
+                && layer
+                    .kda
+                    .as_ref()
+                    .map(|k| k.beta_fused)
+                    .unwrap_or(false);
+            if !fuse_an && !fuse_kda_rms {
                 kernels.rmsnorm(stream, self.xb.ptr, self.x.ptr, layer.attn_norm_w.ptr, h, self.cfg.rms_eps)?;
             }
 
@@ -3289,7 +3297,21 @@ impl<'a> TransformerEngine<'a> {
                 }
                 let beta_ptr = if kda.beta_fused {
                     let rows_qkvfg = 5 * q_dim + self.cfg.n_q_heads;
-                    if dp4a {
+                    if fuse_kda_rms {
+                        // RMSNorm folded into the GEMV (bit-identical to
+                        // rmsnorm + mrp_d1): xb is never materialized.
+                        kernels.gemv_q4_fwb_mrp_d1_persist(
+                            stream,
+                            kq,
+                            kda.w_qkvfg.ptr,
+                            self.x.ptr,
+                            layer.attn_norm_w.ptr,
+                            rows_qkvfg,
+                            h,
+                            0,
+                            self.cfg.rms_eps,
+                        )?;
+                    } else if dp4a {
                         kernels.gemv_q4_fwb_mrp_dp4a(
                             stream,
                             kq,
@@ -4006,11 +4028,11 @@ impl<'a> TransformerEngine<'a> {
                         n_slots,
                     )?;
                 } else if dp4a && m_inter % 256 == 0 {
-                    // Default path: swiglu + quantize + fused serial-slot
-                    // down reduce (measured fastest on sm_86).
+                    // Default path: fused serial-slot down reduce (measured
+                    // fastest on sm_86). swiglu+quantize run as ONE kernel —
+                    // bit-identical qx output, one less launch + round-trip.
                     let qx_stride = ((m_inter / 256) * 512) as u64;
-                    kernels.swiglu_moe(stream, self.gate.ptr, m_inter, n_slots)?;
-                    kernels.quantize_q8_1(
+                    kernels.quantize_q8_1_swiglu(
                         stream,
                         self.qx_moe.ptr,
                         self.gate.ptr,
@@ -4018,6 +4040,7 @@ impl<'a> TransformerEngine<'a> {
                         n_slots,
                         qx_stride,
                         gu_stride,
+                        (m_inter * 4) as u64,
                     )?;
                     kernels.moe_down_reduce_dp4a_fused(
                         stream,

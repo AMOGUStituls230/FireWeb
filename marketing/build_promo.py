@@ -161,7 +161,7 @@ CONTENT = {
         "voice": "en-US-AndrewMultilingualNeural",
         "s1_badge": "FIREWEB ENGINE  ·  PURE RUST + CUDA",
         "s1_sub": "Squeezing 100% Out of Budget GPUs.",
-        "s1_pills": ["82.3 tok/s  Qwen3-4B", "214.2 tok/s  Ling-MoE", "+74% vs Ollama"],
+        "s1_pills": ["80.0 tok/s  Qwen3-4B", "220.0 tok/s  Ling-MoE", "+78% vs Ollama"],
         "s1_vo": "Meet FireWeb. Built from scratch in Rust and hand-written CUDA to squeeze every drop of speed out of modest GPUs like an RTX 3050.",
         "s2_title": "Engineered at the Kernel Level",
         "s2_cards": [
@@ -178,13 +178,13 @@ CONTENT = {
             "2. Coalesced reads align consecutive lanes to 128-byte cache lines.\n"
             "3. Shared memory tiles eliminate redundant global DRAM traffic."
         ),
-        "s3_stats": "82.3 tok/s  ·  3.8 GiB VRAM  ·  Qwen3-4B Q4_K_M",
+        "s3_stats": "80.0 tok/s  ·  3.3 GiB VRAM  ·  Qwen3-4B Q4_K_M",
         "s4_title": "Real Chat Decode Speed (RTX 3050 8 GB)",
         "s4_sub": "Q4_K_M  ·  FP16 KV Cache  ·  ctx = 4096",
-        "s4_vo": "On an RTX 3050, FireWeb crushes Ollama and llama dot cpp: 82.3 tokens per second on Qwen3 4B, and an insane 214.2 tokens per second in MoE mode.",
+        "s4_vo": "On an RTX 3050, FireWeb crushes Ollama and llama dot cpp: 80.0 tokens per second on Qwen3 4B, and an insane 220.0 tokens per second in MoE mode.",
         "s5_title": "4096 Long Context · Zero Stalls",
-        "s5_sub": "Pre-warmed CUDA Graphs & 4/5/16 Attention Splits · 3.8 GiB VRAM",
-        "s5_vo": "Even at 4096 long context with uncompressed FP16 KV cache, pre-warmed CUDA graphs keep decoding smooth in just 3.8 gigabytes of VRAM.",
+        "s5_sub": "Pre-warmed CUDA Graphs & 4/5/16 Attention Splits · 3.3 GiB VRAM",
+        "s5_vo": "Even at 4096 long context with uncompressed FP16 KV cache, pre-warmed CUDA graphs keep decoding smooth in just 3.3 gigabytes of VRAM.",
         "s6_title": "Start in Seconds",
         "s6_sub": "Open Source  ·  MIT License  ·  Native Windows & Linux",
         "s6_vo": "FireWeb is open source on GitHub. Clone, run, and own your local AI speed.",
@@ -194,7 +194,7 @@ CONTENT = {
         "voice": "en-US-AndrewMultilingualNeural",
         "s1_badge": "FIREWEB ENGINE  ·  PURE RUST + CUDA",
         "s1_sub": "Выжимаем 100% из старых видеокарт.",
-        "s1_pills": ["82.3 ток/с  Qwen3-4B", "214.2 ток/с  Ling-MoE", "+74% к Ollama"],
+        "s1_pills": ["80.0 ток/с  Qwen3-4B", "220.0 ток/с  Ling-MoE", "+78% к Ollama"],
         "s1_vo": "Встречайте FireWeb. Движок на Rust и ручном CUDA PTX, который выжимает максимум из бюджетных видеокарт вроде RTX 3050.",
         "s2_title": "Оптимизация на уровне ядер",
         "s2_cards": [
@@ -211,13 +211,13 @@ CONTENT = {
             "2. Коалесцированное чтение объединяет запросы в одну линию 128 байт.\n"
             "3. Shared memory убирает повторные обращения к медленной VRAM."
         ),
-        "s3_stats": "82.3 ток/с  ·  3.8 ГБ VRAM  ·  Qwen3-4B Q4_K_M",
+        "s3_stats": "80.0 ток/с  ·  3.3 ГБ VRAM  ·  Qwen3-4B Q4_K_M",
         "s4_title": "Реальная скорость в чате (RTX 3050 8 ГБ)",
         "s4_sub": "Q4_K_M  ·  FP16 KV-кэш  ·  Контекст 4096",
-        "s4_vo": "На обычной RTX 3050 FireWeb обходит Ollama и llama.cpp: 82.3 токена в секунду на Qwen3 4B и целых 214.2 в MoE-режиме.",
+        "s4_vo": "На обычной RTX 3050 FireWeb обходит Ollama и llama.cpp: 80.0 токена в секунду на Qwen3 4B и целых 220.0 в MoE-режиме.",
         "s5_title": "Долгий контекст 4096 без фризов",
-        "s5_sub": "Прогретые CUDA-графы и 4/5/16 Attention Splits · 3.8 ГБ VRAM",
-        "s5_vo": "Даже на длинном контексте 4096 с полным FP16 KV-кэшем прогретые CUDA-графы держат стабильную скорость и занимают всего 3.8 гигабайта VRAM.",
+        "s5_sub": "Прогретые CUDA-графы и 4/5/16 Attention Splits · 3.3 ГБ VRAM",
+        "s5_vo": "Даже на длинном контексте 4096 с полным FP16 KV-кэшем прогретые CUDA-графы держат стабильную скорость и занимают всего 3.3 гигабайта VRAM.",
         "s6_title": "Запуск за пару секунд",
         "s6_sub": "Открытый код  ·  Работает локально без интернета",
         "s6_vo": "FireWeb открыт на GitHub. Скачай, запусти и получи максимум скорости на своей видеокарте.",
@@ -226,7 +226,7 @@ CONTENT = {
         "voice": "zh-CN-YunxiNeural",
         "s1_badge": "FIREWEB ENGINE  ·  PURE RUST + CUDA",
         "s1_sub": "榨干老旧显卡的每一分算力",
-        "s1_pills": ["82.3 tok/s  Qwen3-4B", "214.2 tok/s  Ling-MoE", "超越 Ollama 74%"],
+        "s1_pills": ["80.0 tok/s  Qwen3-4B", "220.0 tok/s  Ling-MoE", "超越 Ollama 78%"],
         "s1_vo": "欢迎使用 FireWeb。这是一款使用 Rust 和手写 CUDA PTX 从零打造的本地引擎，专为榨干 RTX 3050 等主流显卡的极限性能而生。",
         "s2_title": "底层内核级深度优化",
         "s2_cards": [
@@ -243,13 +243,13 @@ CONTENT = {
             "2. 合并访存将连续线程的读取对齐到 128 字节缓存行。\n"
             "3. 共享内存分块有效减少全局显存的重复带宽消耗。"
         ),
-        "s3_stats": "82.3 tok/s  ·  3.8 GiB 显存  ·  Qwen3-4B Q4_K_M",
+        "s3_stats": "80.0 tok/s  ·  3.3 GiB 显存  ·  Qwen3-4B Q4_K_M",
         "s4_title": "实测对话解码速度 (RTX 3050 8GB)",
         "s4_sub": "Q4_K_M  ·  FP16 KV 缓存  ·  上下文 4096",
-        "s4_vo": "在 RTX 3050 上，FireWeb 全面领先 Ollama 与 llama.cpp：Qwen3 4B 达到每秒 82.3 词元，MoE 模式更是高达每秒 214.2 词元。",
+        "s4_vo": "在 RTX 3050 上，FireWeb 全面领先 Ollama 与 llama.cpp：Qwen3 4B 达到每秒 80.0 词元，MoE 模式更是高达每秒 220.0 词元。",
         "s5_title": "4096 长上下文 · 零卡顿",
-        "s5_sub": "预热 CUDA 图与 4/5/16 注意力分片 · 仅占 3.8 GiB 显存",
-        "s5_vo": "即使在 4096 长上下文与无损 FP16 KV 缓存下，预热的 CUDA 图也能保持丝滑解码，且仅占用 3.8 GB 显存。",
+        "s5_sub": "预热 CUDA 图与 4/5/16 注意力分片 · 仅占 3.3 GiB 显存",
+        "s5_vo": "即使在 4096 长上下文与无损 FP16 KV 缓存下，预热的 CUDA 图也能保持丝滑解码，且仅占用 3.3 GB 显存。",
         "s6_title": "几秒钟即可上手",
         "s6_sub": "开源项目  ·  纯本地隐私推理",
         "s6_vo": "FireWeb 已在 GitHub 开源。立即克隆运行，释放本地显卡的全部潜力。",
@@ -284,7 +284,7 @@ def _render_speed_chart_frame(lang: str, frac: float, out_path: Path) -> None:
     ax.set_facecolor("#10141e")
 
     models = ["Qwen3-4B (Dense)", "Ling-3.0-tiny (MoE)"]
-    fw = [82.3 * frac, 214.2 * frac]
+    fw = [80.0 * frac, 220.0 * frac]
     llama = [65.5 * frac, 139.0 * frac]
     oll = [63.0 * frac, 123.4 * frac]
 
@@ -354,9 +354,9 @@ def _render_vram_chart_frame(lang: str, frac: float, out_path: Path) -> None:
         "Qwen3-4B\nFree VRAM Headroom",
         "Cold Load (.fwb)\n~2.1s Ready",
     ]
-    vals = [3.8, 4.2, 2.1]
+    vals = [3.3, 4.7, 2.1]
     colors = ["#ff6b3d", "#34d399", "#38bdf8"]
-    units = ["3.8 GiB", "4.2 GiB free", "2.1 sec"]
+    units = ["3.3 GiB", "4.7 GiB free", "2.1 sec"]
 
     y = np.arange(len(labels))[::-1]
     h_bar = 0.50
@@ -556,7 +556,7 @@ def render_s3_gui_demo(lang: str, dur: float, out_mp4: Path) -> None:
         # Live tok/s readout
         tps = 0.0
         if t >= 2.2:
-            tps = min(82.3, 46.0 + 36.3 * min(1.0, (t - 2.2) / 3.2))
+            tps = min(80.0, 46.0 + 34.0 * min(1.0, (t - 2.2) / 3.2))
         d.text((mx0, wy0 + 30), "Qwen3-4B-Q4_K_M.compact.fwb", font=f_ui_b, fill=FG)
         d.text((mx0 + 375, wy0 + 30), f"·  {tps:.1f} tok/s" if tps > 0 else "·  ready", font=f_ui_b, fill=ACCENT)
 
