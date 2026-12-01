@@ -1,0 +1,253 @@
+{
+  "args": {
+    "mode": "quality",
+    "model": "both",
+    "tokens": 128,
+    "seq": 4096,
+    "reps": 1,
+    "preset": "short",
+    "raw_ids": ""
+  },
+  "rows": [
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[0]",
+      "prompt_ids": 24,
+      "tok_s": 3.31,
+      "ids_identical": true,
+      "quality": {
+        "chars": 5,
+        "gen_tokens": 1,
+        "flags": [],
+        "ok": true,
+        "sample": "Paris"
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[1]",
+      "prompt_ids": 25,
+      "tok_s": 78.21,
+      "ids_identical": true,
+      "quality": {
+        "chars": 508,
+        "gen_tokens": 128,
+        "flags": [],
+        "ok": true,
+        "sample": "Here's a Python function that checks if a string is a palindrome:  ```python def is_palindrome(s):     return s == s[::-1] ```  ### Explanation: - `s[::-1]` reverses the string. - The function compare"
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[2]",
+      "prompt_ids": 23,
+      "tok_s": 72.34,
+      "ids_identical": true,
+      "quality": {
+        "chars": 376,
+        "gen_tokens": 76,
+        "flags": [],
+        "ok": true,
+        "sample": "A black hole is a region in space where gravity is so strong that nothing, not even light, can escape from it. It forms when a massive star collapses under its own gravity at the end of its life. Blac"
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[3]",
+      "prompt_ids": 36,
+      "tok_s": 73.59,
+      "ids_identical": true,
+      "quality": {
+        "chars": 313,
+        "gen_tokens": 123,
+        "flags": [],
+        "ok": true,
+        "sample": "To find the **average speed** in **km/h**, we use the formula:  $$ \\text{Average speed} = \\frac{\\text{Distance}}{\\text{Time}} $$  Given: - Distance = 60 km   - Time = 45 minutes = $ \\frac{45}{60} = 0."
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[4]",
+      "prompt_ids": 20,
+      "tok_s": 73.41,
+      "ids_identical": true,
+      "quality": {
+        "chars": 451,
+        "gen_tokens": 118,
+        "flags": [],
+        "ok": true,
+        "sample": "Beneath the sky's vast, shifting blue,   The sea whispers secrets to the moon.   Its waves embrace the shore with grace,   A rhythm old as time and space.    Salt in the air, a siren's call,   It crad"
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[5]",
+      "prompt_ids": 26,
+      "tok_s": 35.71,
+      "ids_identical": true,
+      "quality": {
+        "chars": 13,
+        "gen_tokens": 11,
+        "flags": [],
+        "ok": true,
+        "sample": "17 * 23 = 391"
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[6]",
+      "prompt_ids": 23,
+      "tok_s": 23.99,
+      "ids_identical": true,
+      "quality": {
+        "chars": 23,
+        "gen_tokens": 7,
+        "flags": [],
+        "ok": true,
+        "sample": "Погода сегодня хорошая."
+      }
+    },
+    {
+      "model": "qwen",
+      "preset": "short",
+      "label": "short[7]",
+      "prompt_ids": 17,
+      "tok_s": 78.14,
+      "ids_identical": true,
+      "quality": {
+        "chars": 340,
+        "gen_tokens": 80,
+        "flags": [],
+        "ok": true,
+        "sample": "The three primary colors are:  1. Red   2. Blue   3. Yellow    These are the basic colors used in traditional color theory, particularly in painting and art. Note that in additive color models (like l"
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[0]",
+      "prompt_ids": 25,
+      "tok_s": 4.21,
+      "ids_identical": true,
+      "quality": {
+        "chars": 5,
+        "gen_tokens": 1,
+        "flags": [],
+        "ok": true,
+        "sample": "Paris"
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[1]",
+      "prompt_ids": 28,
+      "tok_s": 177.78,
+      "ids_identical": true,
+      "quality": {
+        "chars": 459,
+        "gen_tokens": 128,
+        "flags": [],
+        "ok": true,
+        "sample": "Sure Here's a Python function that checks if a string is a palindrome:  ```python def is_palindrome(s):     # Remove non-alphanumeric characters and convert to lowercase     cleaned = ''.join(char.low"
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[2]",
+      "prompt_ids": 23,
+      "tok_s": 137.13,
+      "ids_identical": true,
+      "quality": {
+        "chars": 299,
+        "gen_tokens": 60,
+        "flags": [],
+        "ok": true,
+        "sample": "A black hole is a region of space where gravity is so strong that nothing, including light, can escape. It forms when a massive star collapses under its own gravity at the end of its life. Black holes"
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[3]",
+      "prompt_ids": 37,
+      "tok_s": 171.81,
+      "ids_identical": true,
+      "quality": {
+        "chars": 366,
+        "gen_tokens": 128,
+        "flags": [],
+        "ok": true,
+        "sample": "To find the average speed in km/h, we need to convert the time from minutes to hours and then use the formula for speed:  \\[ \\text{Speed} = \\frac{\\text{Distance}}{\\text{Time}} \\]  Given: - Distance = "
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[4]",
+      "prompt_ids": 21,
+      "tok_s": 152.12,
+      "ids_identical": true,
+      "quality": {
+        "chars": 265,
+        "gen_tokens": 74,
+        "flags": [],
+        "ok": true,
+        "sample": "The sea, a vast and endless blue, Whispers secrets to the moon, Its waves, a gentle, endless song, A timeless, ever-changing throng.  In its depths, a world of wonder, Where the sun and moon are one, "
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[5]",
+      "prompt_ids": 27,
+      "tok_s": 12.5,
+      "ids_identical": true,
+      "quality": {
+        "chars": 3,
+        "gen_tokens": 3,
+        "flags": [],
+        "ok": true,
+        "sample": "391"
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[6]",
+      "prompt_ids": 24,
+      "tok_s": 30.48,
+      "ids_identical": true,
+      "quality": {
+        "chars": 25,
+        "gen_tokens": 7,
+        "flags": [],
+        "ok": true,
+        "sample": "'Сегодня хорошая погода.'"
+      }
+    },
+    {
+      "model": "ling",
+      "preset": "short",
+      "label": "short[7]",
+      "prompt_ids": 18,
+      "tok_s": 107.71,
+      "ids_identical": true,
+      "quality": {
+        "chars": 159,
+        "gen_tokens": 31,
+        "flags": [],
+        "ok": true,
+        "sample": "The three primary colors are red, blue, and yellow. These colors cannot be created by mixing other colors and are the foundation for creating all other colors."
+      }
+    }
+  ]
+}

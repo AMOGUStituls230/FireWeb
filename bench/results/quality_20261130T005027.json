@@ -1,0 +1,28 @@
+{
+  "args": {
+    "mode": "quality",
+    "model": "qwen",
+    "tokens": 24,
+    "seq": 4096,
+    "reps": 1,
+    "preset": "ids",
+    "raw_ids": "151644,872,198,9707,11,1128,374,220,17,10,17,30,151645,198,151644,77091,198,151667,271,151668,271"
+  },
+  "rows": [
+    {
+      "model": "qwen",
+      "preset": "ids",
+      "label": "raw",
+      "prompt_ids": 21,
+      "tok_s": 16.72,
+      "ids_identical": true,
+      "quality": {
+        "chars": 75,
+        "gen_tokens": 24,
+        "flags": [],
+        "ok": true,
+        "sample": "Hello The answer to 2 + 2 is 4. Let me know if you have any other questions"
+      }
+    }
+  ]
+}

@@ -35,9 +35,14 @@ enum Target {
     Wq(usize),
     Wk(usize),
     Wv(usize),
+    /// Fused QKV projection (`attn_qkv.weight`): rows are q|k|v
+    /// concatenated, matching the manual concat layout used for wqkv.
+    WqkvFused(usize),
     Wo(usize),
     Wgate(usize),
     Wup(usize),
+    /// Fused gate|up projection (`ffn_gate_up.weight`).
+    WgateUp(usize),
     Wdown(usize),
     Wrouter(usize),
     WgateExps(usize),
@@ -128,13 +133,13 @@ fn meta_f32(md: &HashMap<&str, &GgufMetadataValue>, arch: &str, key: &str) -> Op
 }
 
 fn classify(name: &str, n_layers: usize) -> Target {
-    if name == "token_embd.weight" {
+    if name == "token_embd.weight" || name == "embed_tokens.weight" {
         return Target::Embd;
     }
-    if name == "output.weight" {
+    if name == "output.weight" || name == "lm_head.weight" {
         return Target::LmHead;
     }
-    if name == "output_norm.weight" {
+    if name == "output_norm.weight" || name == "final_norm.weight" {
         return Target::OutNorm;
     }
     if let Some(rest) = name.strip_prefix("blk.") {
@@ -145,9 +150,13 @@ fn classify(name: &str, n_layers: usize) -> Target {
                         "attn_q.weight" => Target::Wq(l),
                         "attn_k.weight" => Target::Wk(l),
                         "attn_v.weight" => Target::Wv(l),
-                        "attn_output.weight" | "attn_o.weight" => Target::Wo(l),
+                        "attn_qkv.weight" | "attn_qkv" => Target::WqkvFused(l),
+                        "attn_output.weight" | "attn_o.weight" | "attn_out.weight" => {
+                            Target::Wo(l)
+                        }
                         "ffn_gate.weight" => Target::Wgate(l),
                         "ffn_up.weight" => Target::Wup(l),
+                        "ffn_gate_up.weight" | "ffn_gate_up" => Target::WgateUp(l),
                         "ffn_down.weight" => Target::Wdown(l),
                         "ffn_gate_inp.weight" => Target::Wrouter(l),
                         "ffn_gate_exps.weight" => Target::WgateExps(l),
@@ -156,10 +165,12 @@ fn classify(name: &str, n_layers: usize) -> Target {
                         "ffn_gate_shexp.weight" => Target::WshexpGate(l),
                         "ffn_up_shexp.weight" => Target::WshexpUp(l),
                         "ffn_down_shexp.weight" => Target::WshexpDown(l),
-                        "attn_norm.weight" => Target::AttnNorm(l),
-                        "ffn_norm.weight" => Target::FfnNorm(l),
-                        "attn_q_norm.weight" => Target::QNorm(l),
-                        "attn_k_norm.weight" => Target::KNorm(l),
+                        "attn_norm.weight" | "input_layernorm.weight" => Target::AttnNorm(l),
+                        "ffn_norm.weight" | "post_attention_layernorm.weight" => {
+                            Target::FfnNorm(l)
+                        }
+                        "attn_q_norm.weight" | "q_norm.weight" => Target::QNorm(l),
+                        "attn_k_norm.weight" | "k_norm.weight" => Target::KNorm(l),
                         "exp_probs_b.bias" => Target::ExpBias(l),
                         "ssm_a" => Target::SsmA(l),
                         "ssm_beta.weight" => Target::SsmBeta(l),
@@ -198,6 +209,16 @@ fn read_payload(path: &Path, offset: u64, size: u64) -> Result<Vec<u8>, String> 
 /// Dequantize `n` elements of `dtype` starting at block-aligned element offset.
 fn dequant_range(src: &[u8], dtype: &GgmlType, elem_off: usize, n: usize) -> Result<Vec<f32>, String> {
     let be = quant_block_bytes(dtype);
+    if be == 0 {
+        // Element-wise dtype (F32/F16/BF16): no block structure.
+        let esize = match dtype {
+            GgmlType::F32 => 4usize,
+            GgmlType::F16 | GgmlType::Bf16 => 2,
+            _ => return Err(format!("unsupported dtype {dtype:?} in dequant_range")),
+        };
+        let sub = &src[elem_off * esize..elem_off * esize + n * esize];
+        return dequant_tensor(sub, dtype, n);
+    }
     let ebe = match dtype {
         GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8K => 256,
         GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0 | GgmlType::Q8_1 => 32,
@@ -242,9 +263,11 @@ fn run_job(path: &Path, job: &Job) -> Result<JobOut, String> {
         | Target::Wq(_)
         | Target::Wk(_)
         | Target::Wv(_)
+        | Target::WqkvFused(_)
         | Target::Wo(_)
         | Target::Wgate(_)
         | Target::Wup(_)
+        | Target::WgateUp(_)
         | Target::Wdown(_)
         | Target::WgateExps(_)
         | Target::WupExps(_)
@@ -538,16 +561,28 @@ fn take_q4_bytes(map: &mut HashMap<String, JobOut>, name: &str) -> Result<Vec<u8
 
 /// Repack a Q4_FWB tensor (rows x n_super x 144B row-major) into the
 /// warp-packed layout consumed by `quant_gemv_q4_fwb_mrp`:
-/// per group of 4 rows and per superblock, 512B of lane-major packed
-/// nibbles + 64B of scales = 576B contiguous. Lane l's 16B chunk at
-/// offset l*16 holds the four u32 words (one per row r at l*16 + r*4)
-/// that the kernel used to fetch with 4x ld.u32 at r*128 + l*4, so each
-/// warp now issues ONE ld.global.v4.u32 per superblock instead of four.
-fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+///
+/// PAIR-PACKED layout (v5): superblocks are grouped into pairs. For each
+/// group of 4 rows, `n_pairs = ceil(n_super/2)` consecutive pair slots of
+/// 1152B each (= 9 x 128B, fully 128B-aligned):
+///   pair p covers superblocks s = 2p (first half) and s = 2p+1 (second):
+///     [0..512)    packed nibbles of s=2p   (32 lanes x 16B, lane-major)
+///     [512..1024) packed nibbles of s=2p+1
+///     [1024..1088) scales of s=2p  (4 rows x 16B)
+///     [1088..1152) scales of s=2p+1
+/// Lane l's 16B chunk at packed_base + l*16 holds the four u32 words (one
+/// per row r at l*16 + r*4) that the kernel used to fetch with 4x ld.u32
+/// at r*128 + l*4, so each warp still issues ONE ld.global.v4.u32 per
+/// superblock. Both packed halves and both scale bursts start on 128B
+/// boundaries, eliminating the 64B-misaligned L2 wavefronts of the old
+/// 576B-stride layout. When n_super is odd the last pair's second half is
+/// zero padding (kernels never index it: s < n_super).
+pub(crate) fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let n_super = cols / 256;
     let srow = n_super * 144;
     let ng = rows.div_ceil(4);
-    let gs = n_super * 576;
+    let n_pairs = n_super.div_ceil(2);
+    let gs = n_pairs * 1152;
     let mut dst = vec![0u8; ng * gs];
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -556,7 +591,9 @@ fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     if n_threads <= 1 || ng < 64 || gs == 0 {
         for g in 0..ng {
             for s in 0..n_super {
-                let d = g * gs + s * 576;
+                let p = s >> 1;
+                let d = g * gs + p * 1152 + (s & 1) * 512;
+                let sd = g * gs + p * 1152 + 1024 + (s & 1) * 64;
                 for r in 0..4 {
                     let row = g * 4 + r;
                     if row < rows {
@@ -566,7 +603,7 @@ fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
                             dst[dd..dd + 4]
                                 .copy_from_slice(&src[sb + 16 + l * 4..sb + 16 + l * 4 + 4]);
                         }
-                        dst[d + 512 + r * 16..d + 512 + r * 16 + 16]
+                        dst[sd + r * 16..sd + r * 16 + 16]
                             .copy_from_slice(&src[sb..sb + 16]);
                     }
                 }
@@ -584,7 +621,9 @@ fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
                 for local_g in 0..g_count {
                     let g = g_start + local_g;
                     for s in 0..n_super {
-                        let d = local_g * gs + s * 576;
+                        let p = s >> 1;
+                        let d = local_g * gs + p * 1152 + (s & 1) * 512;
+                        let sd = local_g * gs + p * 1152 + 1024 + (s & 1) * 64;
                         for r in 0..4 {
                             let row = g * 4 + r;
                             if row < rows {
@@ -595,7 +634,7 @@ fn repack_q4_fwb_warp(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
                                         &src[sb + 16 + l * 4..sb + 16 + l * 4 + 4],
                                     );
                                 }
-                                out_chunk[d + 512 + r * 16..d + 512 + r * 16 + 16]
+                                out_chunk[sd + r * 16..sd + r * 16 + 16]
                                     .copy_from_slice(&src[sb..sb + 16]);
                             }
                         }
@@ -1070,7 +1109,8 @@ pub fn load_model<'a>(
                         let mut local = Vec::new();
                         for &i in &chunk {
                             let job = &jobs[i];
-                            let out = run_job(&path, job)?;
+                            let out = run_job(&path, job)
+                                .map_err(|e| format!("{}: {e}", job.name))?;
                             local.push((job.name.clone(), out));
                         }
                         Ok::<_, String>(local)
@@ -1131,22 +1171,41 @@ pub fn load_model<'a>(
             } else if is_mla {
                 // MLA attention layer (store kb/vb in F16)
                 let qa_b = take_q4_bytes(&mut map, &format!("{p}attn_q_a.weight"))?;
-                blobs.push((format!("{p}mla_qa"), repack_q4_fwb_warp(&qa_b, mla_q_lora as usize, h as usize)));
-                blobs.push((format!("{p}mla_qa_norm"), take_f32_bytes(&mut map, &format!("{p}attn_q_a_norm.weight"))?));
                 let qb_b = take_q4_bytes(&mut map, &format!("{p}attn_q_b.weight"))?;
                 let qb_rows = (n_heads * (mla_qk_nope + mla_rope_dim)) as usize;
                 blobs.push((format!("{p}mla_qb"), repack_q4_fwb_warp(&qb_b, qb_rows, mla_q_lora as usize)));
                 let kva_b = take_q4_bytes(&mut map, &format!("{p}attn_kv_a_mqa.weight"))?;
-                let kva_rows = (mla_kv_lora + mla_rope_dim) as usize;
-                blobs.push((format!("{p}mla_kva"), repack_q4_fwb_warp(&kva_b, kva_rows, h as usize)));
+                let kva_rows = kva_b.len() / row_bytes;
                 blobs.push((format!("{p}mla_kva_norm"), take_f32_bytes(&mut map, &format!("{p}attn_kv_a_norm.weight"))?));
                 blobs.push((format!("{p}mla_kb"), take_f32_as_f16_bytes(&mut map, &format!("{p}attn_k_b.weight"))?));
                 blobs.push((format!("{p}mla_vb"), take_f32_as_f16_bytes(&mut map, &format!("{p}attn_v_b.weight"))?));
-                if map.contains_key(&format!("{p}attn_gate.weight")) {
+                let gb_opt = if map.contains_key(&format!("{p}attn_gate.weight")) {
                     mla_has_gate = true;
-                    let gb = take_q4_bytes(&mut map, &format!("{p}attn_gate.weight"))?;
-                    blobs.push((format!("{p}mla_gate"), repack_q4_fwb_warp(&gb, n_heads as usize, h as usize)));
+                    Some(take_q4_bytes(&mut map, &format!("{p}attn_gate.weight"))?)
+                } else {
+                    None
+                };
+                // Pack w_qa + w_kv_a + w_gate into ONE Q4_FWB blob (rows are
+                // independent -> bit-identical) so the three input GEMVs can
+                // launch as a single kernel. repack groups rows in 4s, so
+                // every section must start on a 4-row boundary.
+                let pack_qka = (mla_q_lora as usize) % 4 == 0 && kva_rows % 4 == 0;
+                if pack_qka {
+                    let mut qka_b = qa_b;
+                    qka_b.extend_from_slice(&kva_b);
+                    if let Some(gb) = &gb_opt {
+                        qka_b.extend_from_slice(gb);
+                    }
+                    let qka_rows = qka_b.len() / row_bytes;
+                    blobs.push((format!("{p}mla_qka"), repack_q4_fwb_warp(&qka_b, qka_rows, h as usize)));
+                } else {
+                    blobs.push((format!("{p}mla_qa"), repack_q4_fwb_warp(&qa_b, mla_q_lora as usize, h as usize)));
+                    blobs.push((format!("{p}mla_kva"), repack_q4_fwb_warp(&kva_b, kva_rows, h as usize)));
+                    if let Some(gb) = &gb_opt {
+                        blobs.push((format!("{p}mla_gate"), repack_q4_fwb_warp(gb, n_heads as usize, h as usize)));
+                    }
                 }
+                blobs.push((format!("{p}mla_qa_norm"), take_f32_bytes(&mut map, &format!("{p}attn_q_a_norm.weight"))?));
                 let wo_b = take_q4_bytes(&mut map, &format!("{p}attn_output.weight"))?;
                 blobs.push((format!("{p}wo"), repack_q4_fwb_warp(&wo_b, h as usize, (n_heads * mla_v_dim) as usize)));
             } else if map.contains_key(&format!("{p}attn_q.weight")) {
@@ -1195,10 +1254,10 @@ pub fn load_model<'a>(
                 let exp_row_bytes = m_inter_eff * row_bytes;
                 let d_exp_bytes = (h as usize) * (m_inter_eff / 256) * 144;
                 let mut gu_packed = Vec::with_capacity(
-                    g_exps.len() * 2 + (ne + extra) * 576 + shexp_gu_packed.as_ref().map_or(0, |v| v.len()),
+                    g_exps.len() * 2 + (ne + extra) * 1152 + shexp_gu_packed.as_ref().map_or(0, |v| v.len()),
                 );
                 let mut dn_packed = Vec::with_capacity(
-                    d_exps.len() + (ne + extra) * 576 + shexp_down_packed.as_ref().map_or(0, |v| v.len()),
+                    d_exps.len() + (ne + extra) * 1152 + shexp_down_packed.as_ref().map_or(0, |v| v.len()),
                 );
                 for e in 0..ne {
                     let mut gu_e = Vec::with_capacity(2 * exp_row_bytes);
@@ -1414,22 +1473,50 @@ pub fn load_model<'a>(
             let vb_elems = n_heads as usize * mla_v_dim as usize * mla_kv_lora as usize;
             let kb_is_f16 = w_kb.bytes == kb_elems * 2;
             let vb_is_f16 = w_vb.bytes == vb_elems * 2;
-            let w_gate = if spec.mla_has_gate {
-                Some(loaded.take_view_req(&format!("{p}mla_gate"))?)
+            // Prefer the fused w_qa|w_kv_a|w_gate blob (single input GEMV);
+            // fall back to the three separate blobs on older caches.
+            let qka = loaded.take_view(&format!("{p}mla_qka"));
+            let (w_qa, w_kv_a, w_gate, qka_packed) = if let Some(qka) = qka {
+                // pair-packed group stride: n_pairs = ceil(n_super/2) slots of 1152B
+                let gs = (h as usize / 256).div_ceil(2) * 1152;
+                let qa_rows = mla_q_lora as usize;
+                let kva_rows = mla_kc_dim;
+                let qa_sec = qa_rows / 4 * gs;
+                let kva_sec = kva_rows / 4 * gs;
+                let w_qa = qka.view(0, qa_sec);
+                let w_kv_a = qka.view(qa_sec, kva_sec);
+                let w_gate = if spec.mla_has_gate {
+                    let g_rows = n_heads as usize;
+                    Some(qka.view(qa_sec + kva_sec, g_rows.div_ceil(4) * gs))
+                } else {
+                    None
+                };
+                (w_qa, w_kv_a, w_gate, true)
             } else {
-                None
+                let w_gate = if spec.mla_has_gate {
+                    Some(loaded.take_view_req(&format!("{p}mla_gate"))?)
+                } else {
+                    None
+                };
+                (
+                    loaded.take_view_req(&format!("{p}mla_qa"))?,
+                    loaded.take_view_req(&format!("{p}mla_kva"))?,
+                    w_gate,
+                    false,
+                )
             };
             let mla_gpu = MlaLayerGpu {
-                w_qa: loaded.take_view_req(&format!("{p}mla_qa"))?,
+                w_qa,
                 q_a_norm: loaded.take_view_req(&format!("{p}mla_qa_norm"))?,
                 w_qb: loaded.take_view_req(&format!("{p}mla_qb"))?,
-                w_kv_a: loaded.take_view_req(&format!("{p}mla_kva"))?,
+                w_kv_a,
                 kv_a_norm: loaded.take_view_req(&format!("{p}mla_kva_norm"))?,
                 w_kb,
                 w_vb,
                 kb_is_f16,
                 vb_is_f16,
                 w_gate,
+                qka_packed,
             };
             let wo_b = loaded.take_view_req(&format!("{p}wo"))?;
             (None, Some(mla_gpu), None, wo_b, k_cache, dummy.view(0, 4))
@@ -1577,18 +1664,27 @@ pub fn load_model<'a>(
     let hybrid = if has_hybrid {
         let kc_dim = (mla_kv_lora + mla_rope_dim).max(1) as usize;
         let q_tot = (mla_qk_nope + mla_rope_dim).max(1) as usize;
+        // mla_qa/kva/gate share ONE allocation so the fused w_qa|w_kv_a|
+        // w_gate input GEMV can write all three outputs in a single launch
+        // (row slices at q_lora / q_lora+kc_dim offsets).
+        let mla_qa_len = mla_q_lora.max(1) as usize;
+        let mla_kva_len = kc_dim;
+        let mla_gate_len = n_heads.max(1) as usize;
+        let qka_buf = arena.alloc_f32(mla_qa_len + mla_kva_len + mla_gate_len)?;
+        let mla_kva_v = qka_buf.view(mla_qa_len * 4, mla_kva_len * 4);
+        let mla_gate_v = qka_buf.view((mla_qa_len + mla_kva_len) * 4, mla_gate_len * 4);
         Some(HybridScratch {
             kda_qkvfg: arena.alloc_f32(5 * q_dim + (n_heads as usize).max(16))?,
             kda_cq: arena.alloc_f32(q_dim)?,
             kda_ck: arena.alloc_f32(q_dim)?,
             kda_cv: arena.alloc_f32(q_dim)?,
             kda_beta: arena.alloc_f32(n_heads as usize)?,
-            mla_qa: arena.alloc_f32(mla_q_lora.max(1) as usize)?,
+            mla_qa: qka_buf,
             mla_qb: arena.alloc_f32(n_heads as usize * q_tot)?,
-            mla_kva: arena.alloc_f32(kc_dim)?,
+            mla_kva: mla_kva_v,
             mla_q_abs: arena.alloc_f32(n_heads as usize * kc_dim)?,
             mla_c: arena.alloc_f32(n_heads as usize * mla_kv_lora.max(1) as usize)?,
-            mla_gate: arena.alloc_f32(n_heads as usize)?,
+            mla_gate: mla_gate_v,
             mla_attn_part: arena.alloc_f32(
                 n_heads as usize
                     * MLA_ATTN_SPLITS_MAX as usize
@@ -1803,13 +1899,8 @@ impl<'a> Runner<'a> {
                     self.vocab as u32,
                     eff_pen,
                 )?;
-                if rep_pen_on {
-                    kernels.token_count_bump(
-                        stream,
-                        self.counts_dev.as_ref().unwrap().ptr,
-                        tok_out_ptr,
-                    )?;
-                }
+                // rep-penalty count bump is fused into the epilogue
+                // (counts=0 disables it) — one less graph node per step.
                 kernels.tok_step_epilogue(
                     stream,
                     tok_out_ptr,
@@ -1817,6 +1908,11 @@ impl<'a> Runner<'a> {
                     ring_ptr,
                     step_i,
                     self.engine.iop.ptr,
+                    if rep_pen_on {
+                        self.counts_dev.as_ref().unwrap().ptr
+                    } else {
+                        0
+                    },
                 )?;
             }
             ring_dev.download_async_into_pinned(ring_pin, ring_bytes, stream)?;
@@ -2828,14 +2924,20 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
 
                 let other = cur ^ 1;
                 let was_other_queued = queued[other].is_some();
-                if hit_eos || pending.is_none() {
-                    if queued[other].take().is_some() {
-                        if other == 0 {
-                            runner.ev_a.sync()?;
-                        } else {
-                            runner.ev_b.sync()?;
-                        }
-                    }
+                if hit_eos || pending.is_none() || out.len() >= max_new {
+                    // The other slot's graph is speculative: its tokens are
+                    // discarded, so DON'T wait on its event — that would add
+                    // up to graph_batch tokens of latency before returning.
+                    // The stream is FIFO-ordered, so any later work (this
+                    // call's remainder paths are all gated on a live `pending`
+                    // and are skipped here; the next request's prefill/decode)
+                    // is correctly serialized behind it. Its KV writes land at
+                    // positions >= the returned pos, which the next call
+                    // overwrites (prefix-KV reuse only trusts positions <
+                    // kv_valid_len), and iop/rep-counts/KDA state are reset at
+                    // the top of every call. Its ring_pin is per-slot and is
+                    // never read after this point.
+                    queued[other] = None;
                     pos = (prompt_ids.len() + out.len()) as u32;
                     break;
                 }
@@ -2973,9 +3075,7 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
                                         runner.vocab as u32,
                                         eff_pen,
                                     )?;
-                                    if rep_pen_on {
-                                        kernels.token_count_bump(stream, runner.counts_dev.as_ref().unwrap().ptr, tok_out_ptr)?;
-                                    }
+                                    // rep-penalty count bump fused into epilogue
                                     kernels.tok_step_epilogue(
                                         stream,
                                         tok_out_ptr,
@@ -2983,6 +3083,11 @@ pub fn generate_prefixed_stream<'a, F: FnMut(u32)>(
                                         rem_dev.ptr,
                                         step_i,
                                         runner.engine.iop.ptr,
+                                        if rep_pen_on {
+                                            runner.counts_dev.as_ref().unwrap().ptr
+                                        } else {
+                                            0
+                                        },
                                     )?;
                                 }
                                 rem_dev.download_async_into_pinned(&rem_pin, rem_bytes, stream)?;

@@ -688,30 +688,8 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
                         .sum();
                 }
             }
-            // repack warp-packed for rows x cols
-            let n_super = cols as usize / 256;
-            let srow = n_super * 144;
-            let ng = (rows as usize).div_ceil(4);
-            let gs = n_super * 576;
-            let mut packed = vec![0u8; ng * gs];
-            for g in 0..ng {
-                for s in 0..n_super {
-                    let d = g * gs + s * 576;
-                    for r in 0..4 {
-                        let row = g * 4 + r;
-                        if row < rows as usize {
-                            let sb = row * srow + s * 144;
-                            for l in 0..32 {
-                                let dd = d + l * 16 + r * 4;
-                                packed[dd..dd + 4]
-                                    .copy_from_slice(&q4[sb + 16 + l * 4..sb + 16 + l * 4 + 4]);
-                            }
-                            packed[d + 512 + r * 16..d + 512 + r * 16 + 16]
-                                .copy_from_slice(&q4[sb..sb + 16]);
-                        }
-                    }
-                }
-            }
+            // repack warp-packed (pair-packed 1152B slots) for rows x cols
+            let packed = run::repack_q4_fwb_warp(&q4, rows as usize, cols as usize);
             exp_stride = packed.len();
             all_w_packed.extend_from_slice(&packed);
         }
@@ -839,30 +817,7 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
 
     let test_mod = ctx.load_ptx(&ptx::all_ptx())?;
     let repack_q4_fwb_mrp = |q4: &[u8], rows: usize, cols: usize| -> Vec<u8> {
-        let n_super = cols / 256;
-        let srow = n_super * 144;
-        let ng = rows.div_ceil(4);
-        let gs = n_super * 576;
-        let mut packed = vec![0u8; ng * gs];
-        for g in 0..ng {
-            for s in 0..n_super {
-                let d = g * gs + s * 576;
-                for r in 0..4 {
-                    let row = g * 4 + r;
-                    if row < rows {
-                        let sb = row * srow + s * 144;
-                        for l in 0..32 {
-                            let dd = d + l * 16 + r * 4;
-                            packed[dd..dd + 4]
-                                .copy_from_slice(&q4[sb + 16 + l * 4..sb + 16 + l * 4 + 4]);
-                        }
-                        packed[d + 512 + r * 16..d + 512 + r * 16 + 16]
-                            .copy_from_slice(&q4[sb..sb + 16]);
-                    }
-                }
-            }
-        }
-        packed
+        run::repack_q4_fwb_warp(q4, rows, cols)
     };
 
     // 12. kda_step_sharded_f32 (n_heads=4, head_dim=128) vs kda_step_f32
@@ -1561,41 +1516,23 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         let n_exp = 3usize;
         let n_slots = 2u32;
         let n_super = cols / 256;
-        let row_groups = (rows as usize).div_ceil(4);
-        let exp_stride = row_groups * (n_super as usize) * 576;
         let x_stride_floats = 2 * cols as usize;
-        let mut w_all = Vec::with_capacity(n_exp * exp_stride);
+        let mut exp_stride = 0usize;
+        let mut w_all = Vec::new();
         let mut w_f32_all = Vec::with_capacity(n_exp * rows as usize * cols as usize);
         for e in 0..n_exp {
             let wf: Vec<f32> = (0..(rows as usize * cols as usize))
                 .map(|i| ((i + e * 31) % 17) as f32 * 0.03 - 0.24)
                 .collect();
-            let mut packed = vec![0u8; exp_stride];
-            for g in 0..row_groups {
-                let mut rows4 = [[0f32; 256]; 4];
-                for r in 0..4 {
-                    let row = g * 4 + r;
-                    if row < rows as usize {
-                        rows4[r].copy_from_slice(&wf[row * cols as usize..(row + 1) * cols as usize]);
-                    }
-                }
-                let mut q4 = [0u8; 576];
-                // Reuse quantize_q4_fwb for exact Q4_FWB packing per row then
-                // interleave into the lane-major mrp layout (lane l chunk =
-                // rows 0..3 u32s at l*16 + r*4).
-                let bufs: Vec<Vec<u8>> =
-                    (0..4).map(|r| quantize_q4_fwb(&rows4[r])).collect();
-                for l in 0..32 {
-                    for r in 0..4 {
-                        let dd = l * 16 + r * 4;
-                        q4[dd..dd + 4].copy_from_slice(&bufs[r][16 + l * 4..16 + l * 4 + 4]);
-                    }
-                }
-                for r in 0..4 {
-                    q4[512 + r * 16..512 + (r + 1) * 16].copy_from_slice(&bufs[r][0..16]);
-                }
-                packed[g * 576..(g + 1) * 576].copy_from_slice(&q4);
+            // row-major Q4_FWB (rows x n_super x 144B) then pair-packed repack
+            let mut q4_all = Vec::with_capacity(rows as usize * n_super as usize * 144);
+            for row in 0..rows as usize {
+                q4_all.extend_from_slice(&quantize_q4_fwb(
+                    &wf[row * cols as usize..(row + 1) * cols as usize],
+                ));
             }
+            let packed = run::repack_q4_fwb_warp(&q4_all, rows as usize, cols as usize);
+            exp_stride = packed.len();
             w_all.extend_from_slice(&packed);
             w_f32_all.extend_from_slice(&wf);
         }
@@ -1658,38 +1595,18 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         let rows = 8usize;
         let cols = 512usize;
         let n_super = cols / 256;
-        let row_groups = rows.div_ceil(4);
         let tok = 5u32;
 
-        let mut q4_rows = Vec::with_capacity(rows);
+        let mut q4_all = Vec::with_capacity(rows * n_super * 144);
         for row in 0..rows {
             let wf: Vec<f32> = (0..cols)
                 .map(|c| (((row * 37 + c * 13) % 29) as f32 - 14.0) * 0.04)
                 .collect();
-            q4_rows.push(quantize_q4_fwb(&wf));
+            q4_all.extend_from_slice(&quantize_q4_fwb(&wf));
         }
+        let mrp = run::repack_q4_fwb_warp(&q4_all, rows, cols);
 
-        let mut mrp = vec![0u8; row_groups * n_super * 576];
-        for g in 0..row_groups {
-            for s in 0..n_super {
-                let dst = &mut mrp[(g * n_super + s) * 576..(g * n_super + s + 1) * 576];
-                for r in 0..4 {
-                    let row = g * 4 + r;
-                    if row < rows {
-                        for l in 0..32 {
-                            let dd = l * 16 + r * 4;
-                            dst[dd..dd + 4].copy_from_slice(
-                                &q4_rows[row][s * 144 + 16 + l * 4..s * 144 + 16 + l * 4 + 4],
-                            );
-                        }
-                        dst[512 + r * 16..512 + (r + 1) * 16]
-                            .copy_from_slice(&q4_rows[row][s * 144..s * 144 + 16]);
-                    }
-                }
-            }
-        }
-
-        let cpu_ref = dequantize_q4_fwb(&q4_rows[tok as usize], cols);
+        let cpu_ref = dequantize_q4_fwb(&q4_all[tok as usize * n_super * 144..(tok as usize + 1) * n_super * 144], cols);
         let d_w = ctx.upload_bytes(&mrp)?;
         let d_tok = ctx.upload_bytes(&(!tok).to_le_bytes())?;
         let d_out = ctx.alloc_f32(cols)?;
@@ -1984,8 +1901,10 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         let d_ring = ctx.alloc_bytes(8 * 4)?;
         d_ring.zero()?;
         let d_iop = ctx.upload_bytes(&(20u64 | (21u64 << 32)).to_le_bytes())?;
+        let d_counts = ctx.alloc_bytes(128 * 4)?;
+        d_counts.zero()?;
 
-        kernels.tok_step_epilogue(&stream, d_src.ptr, d_tdev.ptr, d_ring.ptr, 2, d_iop.ptr)?;
+        kernels.tok_step_epilogue(&stream, d_src.ptr, d_tdev.ptr, d_ring.ptr, 2, d_iop.ptr, d_counts.ptr)?;
         stream.sync()?;
 
         assert_eq!(d_src.download_u32(2)?, vec![0, 0], "epilogue did not reset src");
@@ -1996,7 +1915,12 @@ fn verify_kernels(ctx: &CudaContext, kernels: &Kernels<'_>) -> Result<(), String
         assert!(ring.iter().enumerate().all(|(i, &v)| i == 2 || v == 0),
             "epilogue touched wrong ring slot");
         assert_eq!(d_iop.download_u32(2)?, vec![21, 22], "epilogue iop bump");
-        println!("  [PASS] tok_step_epilogue     tok={tok} iop=[21,22]");
+        // fused token_count_bump: counts[tok] == 1, all others untouched
+        let counts = d_counts.download_u32(128)?;
+        assert_eq!(counts[tok as usize], 1, "epilogue fused bump counts[{tok}]");
+        assert!(counts.iter().enumerate().all(|(i, &c)| i == tok as usize || c == 0),
+            "epilogue fused bump touched wrong slot");
+        println!("  [PASS] tok_step_epilogue     tok={tok} iop=[21,22] bump=1");
     }
 
     // 28. embed_q4_k_f32 + embed_q4_k_iop + iop_step_bump (raw Q4_K, 144B/256 elems)
@@ -2580,7 +2504,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     );
     let t_jit = Instant::now();
     let module = ctx.load_ptx(&ptx::all_ptx())?;
-    let kernels = Kernels::from_module(&module)?;
+    let kernels = Kernels::from_module(&ctx, &module)?;
     println!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
     let runner = run::load_model(&ctx, &model_path, max_seq, threads)?;
@@ -2659,7 +2583,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     );
     let t_jit = Instant::now();
     let module = ctx.load_ptx(&ptx::all_ptx())?;
-    let kernels = Kernels::from_module(&module)?;
+    let kernels = Kernels::from_module(&ctx, &module)?;
     eprintln!("PTX JIT: {:.2} ms", t_jit.elapsed().as_secs_f64() * 1000.0);
 
     let runner = run::load_model(&ctx, &model_path, max_seq, threads)?;
@@ -2841,7 +2765,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 fn repro_gqa_q8(args: &[String]) -> Result<(), String> {
     let ctx = CudaContext::new(0)?;
     let module = ctx.load_ptx(&ptx::all_ptx())?;
-    let kernels = Kernels::from_module(&module)?;
+    let kernels = Kernels::from_module(&ctx, &module)?;
     let stream = ctx.create_stream()?;
 
     let seqs: Vec<u32> = args
@@ -2960,7 +2884,7 @@ fn repro_gqa_q8(args: &[String]) -> Result<(), String> {
 fn profile_qwen() -> Result<(), String> {
     let ctx = CudaContext::new(0)?;
     let module = ctx.load_ptx(&ptx::all_ptx())?;
-    let kernels = Kernels::from_module(&module)?;
+    let kernels = Kernels::from_module(&ctx, &module)?;
     let stream = ctx.create_stream()?;
     let ev0 = ctx.create_event()?;
     let ev1 = ctx.create_event()?;
@@ -3418,7 +3342,7 @@ fn main() -> Result<(), String> {
 
     let t_jit = Instant::now();
     let module = ctx.load_ptx(&ptx::all_ptx())?;
-    let kernels = Kernels::from_module(&module)?;
+    let kernels = Kernels::from_module(&ctx, &module)?;
     println!(
         "PTX JIT compiled 10 kernels to sm_86 SASS in {:.2} ms\n",
         t_jit.elapsed().as_secs_f64() * 1000.0

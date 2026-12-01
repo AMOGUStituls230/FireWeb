@@ -215,6 +215,17 @@ pub fn dequant_row(
     row_idx: usize,
 ) -> Result<Vec<f32>, String> {
     let be = quant_block_bytes(dtype);
+    if be == 0 {
+        // Element-wise dtype (F32/F16/BF16): row is `row_elems` contiguous elems.
+        let esize = match dtype {
+            GgmlType::F32 => 4usize,
+            GgmlType::F16 | GgmlType::Bf16 => 2,
+            _ => return Err(format!("unsupported dtype {dtype:?} in dequant_row")),
+        };
+        let off = row_idx * row_elems * esize;
+        let row_src = &src[off..off + row_elems * esize];
+        return dequant_tensor(row_src, dtype, row_elems);
+    }
     let elems_per_block = quant_block_elems(dtype);
     let blocks_per_row = row_elems / elems_per_block;
     let row_start_block = row_idx * blocks_per_row;

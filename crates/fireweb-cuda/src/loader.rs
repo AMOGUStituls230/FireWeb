@@ -22,7 +22,7 @@ use crate::cuda::{CudaContext, CudaEvent, DeviceBuf, PinnedBuf, PinnedDevBuf};
 use crate::model::TransformerConfig;
 
 pub const FWBC3_MAGIC: &[u8; 4] = b"FWC3";
-pub const FWBC3_VERSION: u32 = 4; // v4: lane-major (v4-load) Q4_FWB warp-packed layout
+pub const FWBC3_VERSION: u32 = 5; // v5: 128B-aligned pair-packed Q4_FWB warp layout (1152B pair slots)
 pub const SLAB_ALIGN: u64 = 256;
 pub const SLAB_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const RING_BUFS: usize = 3;

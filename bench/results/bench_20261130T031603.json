@@ -1,0 +1,94 @@
+{
+  "args": {
+    "mode": "bench",
+    "model": "qwen",
+    "tokens": 256,
+    "seq": 4096,
+    "reps": 2,
+    "preset": "long",
+    "raw_ids": ""
+  },
+  "results": [
+    {
+      "model": "qwen",
+      "label": "long:long-ctx",
+      "prompt_ids": 3944,
+      "tokens": 256,
+      "seq": 4096,
+      "reps": 2,
+      "best": {
+        "tok_s": 1.81,
+        "gen_tokens": 43,
+        "wall_s": 26.341,
+        "vram_peak_mib": 3753,
+        "vram_baseline_mib": 892
+      },
+      "all_tok_s": [
+        1.8,
+        1.81
+      ],
+      "ids_identical_across_reps": true,
+      "best_ids": [
+        785,
+        1887,
+        8544,
+        315,
+        279,
+        1467,
+        374,
+        279,
+        15379,
+        315,
+        24231,
+        5440,
+        504,
+        13833,
+        22148,
+        5812,
+        2973,
+        1526,
+        28202,
+        32983,
+        11,
+        1356,
+        380,
+        1087,
+        11,
+        323,
+        6481,
+        70403,
+        11,
+        323,
+        1246,
+        419,
+        13656,
+        32724,
+        33353,
+        279,
+        2884,
+        315,
+        3351,
+        594,
+        44378,
+        21106,
+        13
+      ],
+      "runs": [
+        {
+          "tok_s": 1.8,
+          "gen_tokens": 43,
+          "wall_s": 26.417,
+          "vram_peak_mib": 3750,
+          "error": null
+        },
+        {
+          "tok_s": 1.81,
+          "gen_tokens": 43,
+          "wall_s": 26.341,
+          "vram_peak_mib": 3753,
+          "error": null
+        }
+      ]
+    }
+  ]
+}

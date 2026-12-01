@@ -1,0 +1,19 @@
+{
+  "model": "qwen",
+  "grid": "custom",
+  "tokens": 8,
+  "seq": 4096,
+  "reps": 1,
+  "results": [
+    {
+      "cell": {
+        "FIREWEB_NO_GRAPH": "1"
+      },
+      "env": "FIREWEB_NO_GRAPH=1",
+      "mean_tok_s": 1.36,
+      "per_prompt_tok_s": [
+        1.36
+      ]
+    }
+  ]
+}

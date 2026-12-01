@@ -69,6 +69,7 @@ pub struct Kernels<'a> {
     pub kda_step_sharded_f32: CudaFunction<'a>,
     pub conv1d_silu_qkv_f32: CudaFunction<'a>,
     pub gemv_f16_f32: CudaFunction<'a>,
+    pub rmsnorm_gemv_f16_f32: CudaFunction<'a>,
     pub batched_gemv_f16_f32: CudaFunction<'a>,
     pub quantize_q8_1_fwb_f32: CudaFunction<'a>,
     pub quantize_q8_1_swiglu_fwb_f32: CudaFunction<'a>,
@@ -78,6 +79,7 @@ pub struct Kernels<'a> {
     pub moe_down_reduce_dp4a_f32: CudaFunction<'a>,
     pub moe_down_part_dp4a_f32: CudaFunction<'a>,
     pub moe_down_reduce_f32: CudaFunction<'a>,
+    pub moe_down_reduce_swiglu_f32: CudaFunction<'a>,
     #[allow(dead_code)]
     pub store_tok_bump_f32: CudaFunction<'a>,
     pub qk_rope_kv_q8: CudaFunction<'a>,
@@ -90,11 +92,15 @@ pub struct Kernels<'a> {
     pub gemm_q4_fwb_mrp_m8: CudaFunction<'a>,
     pub gemm_q4_fwb_mrp_m16: CudaFunction<'a>,
     pub iop_fill_seq: CudaFunction<'a>,
+    /// SM count of the device the module was loaded on (for persistent-grid
+    /// launches that must cover every SM, e.g. rmsnorm_gemv_..._persist).
+    pub sm_count: u32,
 }
 
 impl<'a> Kernels<'a> {
-    pub fn from_module(module: &CudaModule<'a>) -> Result<Self, String> {
+    pub fn from_module(ctx: &CudaContext, module: &CudaModule<'a>) -> Result<Self, String> {
         Ok(Self {
+            sm_count: ctx.info.sm_count.max(1) as u32,
             rmsnorm_f32: module.get_fn("rmsnorm_f32")?,
             rope_f32: module.get_fn("rope_f32")?,
             swiglu_f32: module.get_fn("swiglu_f32")?,
@@ -153,6 +159,7 @@ impl<'a> Kernels<'a> {
             kda_step_sharded_f32: module.get_fn("kda_step_sharded_f32")?,
             conv1d_silu_qkv_f32: module.get_fn("conv1d_silu_qkv_f32")?,
             gemv_f16_f32: module.get_fn("gemv_f16_f32")?,
+            rmsnorm_gemv_f16_f32: module.get_fn("rmsnorm_gemv_f16_f32")?,
             batched_gemv_f16_f32: module.get_fn("batched_gemv_f16_f32")?,
             quantize_q8_1_fwb_f32: module.get_fn("quantize_q8_1_fwb_f32")?,
             quantize_q8_1_swiglu_fwb_f32: module.get_fn("quantize_q8_1_swiglu_fwb_f32")?,
@@ -162,6 +169,7 @@ impl<'a> Kernels<'a> {
             moe_down_reduce_dp4a_f32: module.get_fn("moe_down_reduce_dp4a_f32")?,
             moe_down_part_dp4a_f32: module.get_fn("moe_down_part_dp4a_f32")?,
             moe_down_reduce_f32: module.get_fn("moe_down_reduce_f32")?,
+            moe_down_reduce_swiglu_f32: module.get_fn("moe_down_reduce_swiglu_f32")?,
             store_tok_bump_f32: module.get_fn("store_tok_bump_f32")?,
             qk_rope_kv_q8: module.get_fn("qk_rope_kv_q8")?,
             gqa_attn_gqa_q8: module.get_fn("gqa_attn_gqa_q8")?,
@@ -424,7 +432,8 @@ impl<'a> Kernels<'a> {
     }
 
     /// Persistent SMEM-cached (optional RMSNorm) + Q4_FWB depth-1 GEMV.
-    /// Grid: (80,1,1), Block: (256,1,1) -> 4 blocks/SM on 20-SM GPUs. Requires cols <= 2560, cols % 256 == 0.
+    /// Grid: (sm_count * 4, 1, 1), Block: (256, 1, 1) -> 4 blocks/SM.
+    /// Requires cols <= 2560, cols % 256 == 0.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_q4_fwb_mrp_d1_persist(
         &self,
@@ -456,7 +465,7 @@ impl<'a> Kernels<'a> {
         ];
         unsafe {
             self.rmsnorm_gemv_q4_fwb_mrp_d1_persist.launch(
-                (80, 1, 1),
+                (self.sm_count * 4, 1, 1),
                 (256, 1, 1),
                 0,
                 stream.stream,
@@ -990,8 +999,9 @@ impl<'a> Kernels<'a> {
     }
 
     /// Fused decode epilogue: tok_dev <- *src, ring[idx] <- !low32(*src),
-    /// *src <- 0, iop[0..1] += 1. Replaces memset + store_tok_at +
-    /// iop_step_bump with a single kernel inside the unrolled decode graph.
+    /// *src <- 0, iop[0..1] += 1, and (when `counts` != 0) counts[tok] += 1.
+    /// Replaces memset + store_tok_at + iop_step_bump + token_count_bump
+    /// with a single kernel inside the unrolled decode graph.
     #[allow(clippy::too_many_arguments)]
     pub fn tok_step_epilogue(
         &self,
@@ -1001,17 +1011,20 @@ impl<'a> Kernels<'a> {
         ring: u64,
         mut idx: u32,
         iop: u64,
+        counts: u64,
     ) -> Result<(), String> {
         let mut p_src = src;
         let mut p_tdev = tok_dev;
         let mut p_ring = ring;
         let mut p_iop = iop;
+        let mut p_counts = counts;
         let mut params = [
             &mut p_src as *mut u64 as *mut c_void,
             &mut p_tdev as *mut u64 as *mut c_void,
             &mut p_ring as *mut u64 as *mut c_void,
             &mut idx as *mut u32 as *mut c_void,
             &mut p_iop as *mut u64 as *mut c_void,
+            &mut p_counts as *mut u64 as *mut c_void,
         ];
         unsafe {
             self.tok_step_epilogue.launch(
@@ -1975,6 +1988,7 @@ impl<'a> Kernels<'a> {
         iop: u64,
         mut inv_sqrt_d: f32,
         mut n_splits: u32,
+        mut max_seq: u32,
     ) -> Result<(), String> {
         let mut p_q = q;
         let mut p_kc = kc;
@@ -1989,6 +2003,7 @@ impl<'a> Kernels<'a> {
             &mut inv_sqrt_d as *mut f32 as *mut c_void,
             &mut p_part as *mut u64 as *mut c_void,
             &mut n_splits as *mut u32 as *mut c_void,
+            &mut max_seq as *mut u32 as *mut c_void,
         ];
         unsafe {
             self.mla_attn_f16_spw.launch(
@@ -2335,6 +2350,50 @@ impl<'a> Kernels<'a> {
         }
     }
 
+    /// Fused rmsnorm -> MoE router GEMV (f16 weights). Bit-identical to
+    /// `rmsnorm` followed by `gemv_f16`: the normed vector is also written
+    /// to `out_x` for downstream consumers (top-k experts, shared expert,
+    /// indexed w_gu_exps GEMV, DP4A quantizer). Requires cols % 256 == 0 and
+    /// cols <= 4096.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_f16(
+        &self,
+        stream: &CudaStream<'_>,
+        y: u64,
+        w_f16: u64,
+        x_in: u64,
+        out_x: u64,
+        wn: u64,
+        mut rows: u32,
+        mut cols: u32,
+        mut eps: f32,
+    ) -> Result<(), String> {
+        let mut p_y = y;
+        let mut p_w = w_f16;
+        let mut p_x = x_in;
+        let mut p_out = out_x;
+        let mut p_wn = wn;
+        let mut params = [
+            &mut p_y as *mut u64 as *mut c_void,
+            &mut p_w as *mut u64 as *mut c_void,
+            &mut p_x as *mut u64 as *mut c_void,
+            &mut p_out as *mut u64 as *mut c_void,
+            &mut p_wn as *mut u64 as *mut c_void,
+            &mut rows as *mut u32 as *mut c_void,
+            &mut cols as *mut u32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+        ];
+        unsafe {
+            self.rmsnorm_gemv_f16_f32.launch(
+                (rows.div_ceil(4).max(1), 1, 1),
+                (256, 1, 1),
+                0,
+                stream.stream,
+                &mut params,
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn batched_gemv_f16(
         &self,
@@ -2616,6 +2675,54 @@ impl<'a> Kernels<'a> {
         }
     }
 
+    /// Fused variant of [`Self::moe_down_reduce`]: computes silu(gate)*up
+    /// inline in the x-load path. `x_base` must point at the per-slot
+    /// [gate | up] buffer (slot stride = 2*cols*4). Bit-identical to
+    /// `swiglu_moe` + `moe_down_reduce`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_reduce_swiglu(
+        &self,
+        stream: &CudaStream<'_>,
+        x: u64,
+        w_base: u64,
+        x_base: u64,
+        exp_idx: u64,
+        exp_wts: u64,
+        mut rows: u32,
+        cols: u32,
+        mut exp_stride: u64,
+        mut x_stride: u64,
+        mut n_slots: u32,
+    ) -> Result<(), String> {
+        let mut n_super = cols / Q4_FWB_BLOCK_SIZE as u32;
+        let mut p_x = x;
+        let mut p_w = w_base;
+        let mut p_xb = x_base;
+        let mut p_eidx = exp_idx;
+        let mut p_ewts = exp_wts;
+        let mut params = [
+            &mut p_x as *mut u64 as *mut c_void,
+            &mut p_w as *mut u64 as *mut c_void,
+            &mut p_xb as *mut u64 as *mut c_void,
+            &mut p_eidx as *mut u64 as *mut c_void,
+            &mut p_ewts as *mut u64 as *mut c_void,
+            &mut rows as *mut u32 as *mut c_void,
+            &mut n_super as *mut u32 as *mut c_void,
+            &mut exp_stride as *mut u64 as *mut c_void,
+            &mut x_stride as *mut u64 as *mut c_void,
+            &mut n_slots as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            self.moe_down_reduce_swiglu_f32.launch(
+                (rows.div_ceil(8).max(1), 1, 1),
+                (128, 1, 1),
+                0,
+                stream.stream,
+                &mut params,
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_down_reduce_dp4a(
         &self,
@@ -2826,6 +2933,10 @@ pub struct MlaLayerGpu<'a> {
     pub w_gate: Option<DeviceBuf<'a>>,
     pub kb_is_f16: bool,
     pub vb_is_f16: bool,
+    /// w_qa|w_kv_a|w_gate packed into one blob (row order qa,kva,gate) and
+    /// hs.mla_qa/kva/gate are contiguous slices of one buffer -> the three
+    /// input GEMVs can run as a single launch.
+    pub qka_packed: bool,
 }
 
 pub struct MoeLayerGpu<'a> {
@@ -3246,10 +3357,11 @@ impl<'a> TransformerEngine<'a> {
             .unwrap_or(true);
         let moe_split_env = std::env::var_os("FIREWEB_MOE_SPLIT").is_some();
 
-        // Fused rmsnorm->GEMV and SwiGLU->wdown are opt-in: on RTX 3050 (sm_86),
-        // standalone rmsnorm + mrp GEMV is ~1.86 ms/tok faster because
-        // rmsnorm_gemv_q4_fwb_mrp repeats RMSNorm in every block (16KB smem)
-        // and mrp_swiglu adds exp2/rcp ALU pressure inside the GEMV loop.
+        // Fused rmsnorm->GEMV is opt-in (FIREWEB_FUSE_RMS): on RTX 3050
+        // (sm_86) standalone rmsnorm + mrp GEMV measures faster because
+        // rmsnorm_gemv_q4_fwb_mrp repeats RMSNorm in every block (16KB smem).
+        // SwiGLU->wdown fusion (fuse_wd) is default-on with FIREWEB_FUSE_SWIGLU=0
+        // opt-out; mrp_swiglu adds exp2/rcp ALU pressure inside the GEMV loop.
         let persist_rms = packed
             && !dp4a
             && !splitk
@@ -3260,11 +3372,13 @@ impl<'a> TransformerEngine<'a> {
             && h <= 4096
             && h % 256 == 0
             && std::env::var_os("FIREWEB_FUSE_RMS").is_some();
+        // FIREWEB_FUSE_SWIGLU=0 opts out of the fused SwiGLU->wdown GEMV
+        // (default on; requires packed non-DP4A non-splitk weights).
         let fuse_wd = packed
             && !dp4a
             && !splitk
             && inter % 256 == 0
-            && std::env::var_os("FIREWEB_FUSE_SWIGLU").is_some();
+            && std::env::var("FIREWEB_FUSE_SWIGLU").map(|v| v != "0").unwrap_or(true);
         for layer in &self.layers {
             // 1. Attention RMSNorm (fused into the wqkv GEMV when eligible)
             let fuse_an = (fuse_rms || persist_rms)
@@ -3444,13 +3558,24 @@ impl<'a> TransformerEngine<'a> {
                         "MLA dims exceed attention kernel smem limits (kc_dim={kc_dim} > 576 or kv_lora={kv_lora} > 512)"
                     ));
                 }
+                // w_qa|w_kv_a|w_gate share cols=h and (when qka_packed) one
+                // contiguous weight blob + one contiguous output buffer, so
+                // the three GEMVs fuse into a single launch. Rows are
+                // independent -> bit-identical.
+                let qka_rows = q_lora as usize + kc_dim as usize + if mla.w_gate.is_some() { nqh as usize } else { 0 };
                 if dp4a {
                     kernels.quantize_q8_1(stream, self.qx_xb.ptr, self.xb.ptr, h, 1, 0, 0)?;
-                    kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_qa.ptr, mla.w_qa.ptr, self.qx_xb.ptr, q_lora, h, 0)?;
-                    kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_kva.ptr, mla.w_kv_a.ptr, self.qx_xb.ptr, kc_dim, h, 0)?;
-                    if let Some(ref wg) = mla.w_gate {
-                        kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_gate.ptr, wg.ptr, self.qx_xb.ptr, nqh, h, 0)?;
+                    if mla.qka_packed {
+                        kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_qa.ptr, mla.w_qa.ptr, self.qx_xb.ptr, qka_rows as u32, h, 0)?;
+                    } else {
+                        kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_qa.ptr, mla.w_qa.ptr, self.qx_xb.ptr, q_lora, h, 0)?;
+                        kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_kva.ptr, mla.w_kv_a.ptr, self.qx_xb.ptr, kc_dim, h, 0)?;
+                        if let Some(ref wg) = mla.w_gate {
+                            kernels.gemv_q4_fwb_mrp_dp4a(stream, hs.mla_gate.ptr, wg.ptr, self.qx_xb.ptr, nqh, h, 0)?;
+                        }
                     }
+                } else if mla.qka_packed {
+                    gemv(hs.mla_qa.ptr, mla.w_qa.ptr, self.xb.ptr, qka_rows as u32, h)?;
                 } else {
                     gemv(hs.mla_qa.ptr, mla.w_qa.ptr, self.xb.ptr, q_lora, h)?;
                     gemv(hs.mla_kva.ptr, mla.w_kv_a.ptr, self.xb.ptr, kc_dim, h)?;
@@ -3579,6 +3704,7 @@ impl<'a> TransformerEngine<'a> {
                         self.iop.ptr,
                         mla_inv_sd,
                         mla_splits,
+                        self.cfg.max_seq,
                     )?;
                 } else {
                 kernels.mla_attn_split(
@@ -3879,12 +4005,23 @@ impl<'a> TransformerEngine<'a> {
                 }
             }
 
-            // 7. FFN RMSNorm (fused into the wgu GEMV when eligible)
+            // 7. FFN RMSNorm (fused into the wgu GEMV when eligible). For MoE
+            // layers with an f16 router the norm is fused into the router
+            // GEMV instead (rmsnorm_gemv_f16_f32 reproduces rmsnorm_f32
+            // bit-exactly and still writes the normed xb for the top-k
+            // consumers: shared-expert GEMV, indexed w_gu_exps, DP4A q8).
             let fuse_fn = (fuse_rms || persist_rms)
                 && layer.moe.is_none()
                 && layer.w_router.is_none()
                 && layer.wgu.is_some();
-            if !fuse_fn {
+            let fuse_moe_rms = layer
+                .moe
+                .as_ref()
+                .map(|m| m.router_is_f16)
+                .unwrap_or(false)
+                && h % 256 == 0
+                && h <= 4096;
+            if !fuse_fn && !fuse_moe_rms {
                 kernels.rmsnorm(stream, self.xb.ptr, self.x.ptr, layer.ffn_norm_w.ptr, h, self.cfg.rms_eps)?;
             }
 
@@ -3892,7 +4029,21 @@ impl<'a> TransformerEngine<'a> {
             if let Some(ref moe) = layer.moe {
                 let m_inter = if self.cfg.moe_inter > 0 { self.cfg.moe_inter } else { inter };
                 if moe.router_is_f16 {
-                    kernels.gemv_f16(stream, self.router_logits.ptr, moe.w_router.ptr, self.xb.ptr, self.cfg.n_experts, h)?;
+                    if fuse_moe_rms {
+                        kernels.rmsnorm_gemv_f16(
+                            stream,
+                            self.router_logits.ptr,
+                            moe.w_router.ptr,
+                            self.x.ptr,
+                            self.xb.ptr,
+                            layer.ffn_norm_w.ptr,
+                            self.cfg.n_experts,
+                            h,
+                            self.cfg.rms_eps,
+                        )?;
+                    } else {
+                        kernels.gemv_f16(stream, self.router_logits.ptr, moe.w_router.ptr, self.xb.ptr, self.cfg.n_experts, h)?;
+                    }
                 } else {
                     kernels.gemv_f32(stream, self.router_logits.ptr, moe.w_router.ptr, self.xb.ptr, self.cfg.n_experts, h)?;
                 }
@@ -4056,8 +4207,10 @@ impl<'a> TransformerEngine<'a> {
                         n_slots,
                     )?;
                 } else {
-                    kernels.swiglu_moe(stream, self.gate.ptr, m_inter, n_slots)?;
-                    kernels.moe_down_reduce(
+                    // Fused: down-GEMV computes silu(gate)*up inline in its
+                    // x-load — bit-identical to swiglu_moe + moe_down_reduce,
+                    // one less launch + 2*m_inter*n_slots*4B round-trip.
+                    kernels.moe_down_reduce_swiglu(
                         stream,
                         self.x.ptr,
                         moe.w_down_exps.ptr,
@@ -4193,12 +4346,20 @@ impl<'a> TransformerEngine<'a> {
                     // Fused: wdown GEMV computes silu(gate)*up in its x-load
                     // path — bit-identical to swiglu + gemv_res, one less
                     // kernel launch and no 2*inter*4B swiglu round-trip.
+                    // With a packed wgu the up half lives at gate+inter*4
+                    // (the wgu GEMV writes 2*inter contiguous rows there);
+                    // with separate w_gate/w_up it is the standalone buffer.
+                    let up_ptr = if layer.wgu.is_some() {
+                        self.gate.ptr + (inter as u64) * 4
+                    } else {
+                        self.up.ptr
+                    };
                     kernels.gemv_q4_fwb_mrp_swiglu(
                         stream,
                         self.x.ptr,
                         layer.w_down[0].ptr,
                         self.gate.ptr,
-                        self.up.ptr,
+                        up_ptr,
                         h,
                         inter,
                         self.x.ptr,
